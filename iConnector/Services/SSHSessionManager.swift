@@ -241,7 +241,7 @@ final class SSHSessionManager {
 
             let useEmbeddedTsnet = EmbeddedTailscaleManager.shared.isEnabled && Self.shouldRouteViaEmbeddedTailscale(hostname: profile.hostname)
             if useEmbeddedTsnet {
-                emitLocalNotice("正在通过内置 Tailscale (tsnet，兼容 Shadowrocket) 建立加密通道 -> \(profile.hostname):\(profile.port)...\r\n")
+                emitLocalNotice("1/2 正在通过内置 Tailscale (tsnet) 拨通 \(profile.hostname):\(profile.port)...\r\n")
                 let forward = try await EmbeddedTailscaleManager.shared.openForward(
                     host: profile.hostname,
                     port: profile.port
@@ -249,6 +249,7 @@ final class SSHSessionManager {
                 self.activeTsnetForwardID = forward.id
                 dialHost = "127.0.0.1"
                 dialPort = forward.localPort
+                emitLocalNotice("2/2 Tailscale 隧道已打通，正在进行 SSH 密钥握手 (\(targetCols)×\(targetRows))...\r\n")
             } else {
                 emitLocalNotice("正在通过系统网络栈连接 \(profile.username)@\(profile.hostname):\(profile.port) (\(targetCols)×\(targetRows))...\r\n")
             }
@@ -413,9 +414,17 @@ final class SSHSessionManager {
     }
 
     private func describeError(_ error: Error, profile: SSHConnectProfile) -> String {
+        if let channelError = error as? ChannelError {
+            switch channelError {
+            case .connectTimeout:
+                return "SSH 握手超时（网络/DERP 延迟偏高），请点「一键重连」重试，或检查当前网络。"
+            default:
+                return "底层通道错误：\(channelError)"
+            }
+        }
         let raw = error.localizedDescription
         if raw.localizedCaseInsensitiveContains("timed out") || raw.localizedCaseInsensitiveContains("timeout") {
-            return "连接超时，请确认 iPhone 上的 Tailscale 已开启且 \(profile.hostname):\(profile.port) 可达。"
+            return "连接超时，请确认 Tailscale 已在线且 \(profile.hostname):\(profile.port) 可达。"
         }
         return raw
     }

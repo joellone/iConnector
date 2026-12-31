@@ -336,14 +336,27 @@ func tsnet_open_forward(targetAddrC *C.char) *C.char {
 		return jsonCString(forwardResponse{Error: "内置 Tailscale 未启动，请先在首页开启并登录"})
 	}
 
+	// 先在 Go 侧通过 tsnet 真正拨通远端 TCP（允许最多 25 秒用于 DERP/WireGuard 冷启动握手），
+	// 避免占用 Citadel 10 秒的 SSH loginTimeout 导致 NIOCore.ChannelError error 0 超时。
+	dialCtx, dialCancel := context.WithTimeout(parentCtx, 25*time.Second)
+	appendLog("pre-dialing %s via tsnet...", targetAddr)
+	remoteConn, err := srv.Dial(dialCtx, "tcp", targetAddr)
+	dialCancel()
+	if err != nil {
+		appendLog("pre-dial %s failed: %v", targetAddr, err)
+		return jsonCString(forwardResponse{Error: fmt.Sprintf("Tailscale 拨号 %s 失败: %v", targetAddr, err)})
+	}
+
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
+		_ = remoteConn.Close()
 		return jsonCString(forwardResponse{Error: fmt.Sprintf("local listen failed: %v", err)})
 	}
 
 	tcpAddr, ok := ln.Addr().(*net.TCPAddr)
 	if !ok {
 		_ = ln.Close()
+		_ = remoteConn.Close()
 		return jsonCString(forwardResponse{Error: "failed to resolve local forward port"})
 	}
 
@@ -357,7 +370,8 @@ func tsnet_open_forward(targetAddrC *C.char) *C.char {
 	}
 	mu.Unlock()
 
-	go serveForward(fwdCtx, srv, ln, targetAddr, id)
+	appendLog("forward #%d pre-dialed %s -> local 127.0.0.1:%d", id, targetAddr, tcpAddr.Port)
+	go servePreDialedForward(fwdCtx, ln, remoteConn, targetAddr, id)
 
 	return jsonCString(forwardResponse{
 		ID:   id,
@@ -365,52 +379,45 @@ func tsnet_open_forward(targetAddrC *C.char) *C.char {
 	})
 }
 
-func serveForward(ctx context.Context, srv *tsnet.Server, ln net.Listener, targetAddr string, id int64) {
+func servePreDialedForward(ctx context.Context, ln net.Listener, remoteConn net.Conn, targetAddr string, id int64) {
 	defer func() {
 		_ = ln.Close()
+		_ = remoteConn.Close()
 		mu.Lock()
 		delete(forwards, id)
 		mu.Unlock()
 	}()
 
-	for {
-		localConn, err := ln.Accept()
-		if err != nil {
-			if !errors.Is(err, net.ErrClosed) {
-				appendLog("forward #%d accept error: %v", id, err)
-			}
-			return
+	// 等待 Swift 侧本地连接接入（最多 15 秒）
+	if tcpLn, ok := ln.(*net.TCPListener); ok {
+		_ = tcpLn.SetDeadline(time.Now().Add(15 * time.Second))
+	}
+
+	localConn, err := ln.Accept()
+	if err != nil {
+		if !errors.Is(err, net.ErrClosed) {
+			appendLog("forward #%d local accept error: %v", id, err)
 		}
+		return
+	}
+	defer localConn.Close()
+	_ = ln.Close()
 
-		go func(lc net.Conn) {
-			defer lc.Close()
-			dialCtx, cancel := context.WithTimeout(ctx, 25*time.Second)
-			defer cancel()
+	appendLog("forward #%d bridging local <-> %s", id, targetAddr)
 
-			appendLog("forward #%d dialing %s via tsnet...", id, targetAddr)
-			remoteConn, err := srv.Dial(dialCtx, "tcp", targetAddr)
-			if err != nil {
-				appendLog("forward #%d dial %s failed: %v", id, targetAddr, err)
-				return
-			}
-			defer remoteConn.Close()
-			appendLog("forward #%d connected to %s", id, targetAddr)
+	errCh := make(chan error, 2)
+	go func() {
+		_, e := io.Copy(remoteConn, localConn)
+		errCh <- e
+	}()
+	go func() {
+		_, e := io.Copy(localConn, remoteConn)
+		errCh <- e
+	}()
 
-			errCh := make(chan error, 2)
-			go func() {
-				_, e := io.Copy(remoteConn, lc)
-				errCh <- e
-			}()
-			go func() {
-				_, e := io.Copy(lc, remoteConn)
-				errCh <- e
-			}()
-
-			select {
-			case <-ctx.Done():
-			case <-errCh:
-			}
-		}(localConn)
+	select {
+	case <-ctx.Done():
+	case <-errCh:
 	}
 }
 
