@@ -19,6 +19,7 @@ struct HostEditorView: View {
     @State private var fixedCols: Int = 100
     @State private var fixedRows: Int = 40
     @State private var autoCommand: String = ""
+    @State private var tmuxPrefix: TmuxPrefixKey = .ctrlD
     @State private var keepAliveInterval: Int = 30
     @State private var themeID: String = TerminalTheme.termiusDark.id
     @State private var fontSize: Double = 12
@@ -111,6 +112,13 @@ struct HostEditorView: View {
                 }
 
                 Section {
+                    Picker("tmux 前缀键", selection: $tmuxPrefix) {
+                        ForEach(TmuxPrefixKey.allCases) { key in
+                            Text(key.label).tag(key)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+
                     TextField("例如：tmux attach || tmux new", text: $autoCommand)
                         .autocorrectionDisabled()
                         .textInputAutocapitalization(.never)
@@ -122,7 +130,7 @@ struct HostEditorView: View {
                         quickAutoCmdChip("清空", value: "")
                     }
                 } header: {
-                    Text("连接后自动命令（可选）")
+                    Text("tmux 与启动命令（可选）")
                 }
 
                 Section("终端外观与保活") {
@@ -198,6 +206,7 @@ struct HostEditorView: View {
             fixedCols = host.fixedCols
             fixedRows = host.fixedRows
             autoCommand = host.autoCommand
+            tmuxPrefix = host.tmuxPrefix
             keepAliveInterval = host.keepAliveInterval
             themeID = host.themeID
             fontSize = host.fontSize
@@ -245,6 +254,7 @@ struct HostEditorView: View {
                 host.fixedCols = fixedCols
                 host.fixedRows = fixedRows
                 host.autoCommand = autoCommand.trimmingCharacters(in: .whitespacesAndNewlines)
+                host.tmuxPrefix = tmuxPrefix
                 host.keepAliveInterval = keepAliveInterval
                 host.themeID = themeID
                 host.fontSize = fontSize
@@ -264,6 +274,7 @@ struct HostEditorView: View {
                     fixedCols: fixedCols,
                     fixedRows: fixedRows,
                     autoCommand: autoCommand.trimmingCharacters(in: .whitespacesAndNewlines),
+                    tmuxPrefix: tmuxPrefix,
                     keepAliveInterval: keepAliveInterval,
                     themeID: themeID,
                     fontSize: fontSize,

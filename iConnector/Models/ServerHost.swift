@@ -15,6 +15,30 @@ enum SSHAuthType: String, Codable, CaseIterable, Identifiable {
     }
 }
 
+enum TmuxPrefixKey: String, Codable, CaseIterable, Identifiable {
+    case ctrlD = "ctrlD"
+    case ctrlB = "ctrlB"
+    case ctrlA = "ctrlA"
+
+    var id: String { rawValue }
+
+    var label: String {
+        switch self {
+        case .ctrlD: return "Ctrl+D"
+        case .ctrlB: return "Ctrl+B"
+        case .ctrlA: return "Ctrl+A"
+        }
+    }
+
+    var byte: UInt8 {
+        switch self {
+        case .ctrlD: return 0x04
+        case .ctrlB: return 0x02
+        case .ctrlA: return 0x01
+        }
+    }
+}
+
 enum PTYResolutionMode: String, Codable, CaseIterable, Identifiable {
     case fixed100x40 = "fixed100x40"
     case fixed80x40 = "fixed80x40"
@@ -62,6 +86,7 @@ final class ServerHost {
     var fixedCols: Int
     var fixedRows: Int
     var autoCommand: String
+    var tmuxPrefixRaw: String = TmuxPrefixKey.ctrlD.rawValue
     var keepAliveInterval: Int
     var themeID: String
     var fontSize: Double
@@ -81,6 +106,7 @@ final class ServerHost {
         fixedCols: Int = 100,
         fixedRows: Int = 40,
         autoCommand: String = "",
+        tmuxPrefix: TmuxPrefixKey = .ctrlD,
         keepAliveInterval: Int = 30,
         themeID: String = TerminalTheme.termiusDark.id,
         fontSize: Double = 12,
@@ -99,6 +125,7 @@ final class ServerHost {
         self.fixedCols = fixedCols
         self.fixedRows = fixedRows
         self.autoCommand = autoCommand
+        self.tmuxPrefixRaw = tmuxPrefix.rawValue
         self.keepAliveInterval = keepAliveInterval
         self.themeID = themeID
         self.fontSize = fontSize
@@ -115,6 +142,11 @@ final class ServerHost {
     var ptyMode: PTYResolutionMode {
         get { PTYResolutionMode(rawValue: ptyModeRaw) ?? .fixed100x40 }
         set { ptyModeRaw = newValue.rawValue }
+    }
+
+    var tmuxPrefix: TmuxPrefixKey {
+        get { TmuxPrefixKey(rawValue: tmuxPrefixRaw) ?? .ctrlD }
+        set { tmuxPrefixRaw = newValue.rawValue }
     }
 
     var effectiveFixedDimensions: (cols: Int, rows: Int)? {

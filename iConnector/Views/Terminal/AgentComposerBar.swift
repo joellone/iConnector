@@ -4,6 +4,7 @@ struct AgentComposerBar: View {
     @Binding var draftText: String
     @Binding var directKeyboardMode: Bool
     let isConnected: Bool
+    let tmuxPrefix: TmuxPrefixKey
 
     let onSendPrompt: (String) -> Void
     let onSendRawBytes: ([UInt8]) -> Void
@@ -30,29 +31,59 @@ struct AgentComposerBar: View {
                         arrowButton("arrow.right") { onSendRawBytes(Array("\u{1B}[C".utf8)) }
                     }
 
+                    // 一键无前缀切窗口（适配 Alt+L 上一窗口 / Alt+R 下一窗口）
+                    HStack(spacing: 4) {
+                        controlChip("‹窗", tint: AppTheme.accentAmber) {
+                            sendPreviousWindow()
+                        }
+                        controlChip("窗›", tint: AppTheme.accentAmber) {
+                            sendNextWindow()
+                        }
+                    }
+
                     Menu {
-                        Button("tmux 翻页模式 (Ctrl+B [)") {
-                            onSendTmuxSequence([0x02, UInt8(ascii: "[")])
+                        Section("窗口管理（\(tmuxPrefix.label) / Alt 快捷）") {
+                            Button("上一个窗口 (\(tmuxPrefix == .ctrlD ? "Alt+L" : "\(tmuxPrefix.label) p"))") {
+                                sendPreviousWindow()
+                            }
+                            Button("下一个窗口 (\(tmuxPrefix == .ctrlD ? "Alt+R" : "\(tmuxPrefix.label) n"))") {
+                                sendNextWindow()
+                            }
+                            Button("新建窗口 (\(tmuxPrefix == .ctrlD ? "Alt+C" : "\(tmuxPrefix.label) c"))") {
+                                sendNewWindow()
+                            }
                         }
-                        Button("退出翻页模式 (q)") {
-                            onSendRawBytes([UInt8(ascii: "q")])
+
+                        Section("翻页与面板（前缀 \(tmuxPrefix.label)）") {
+                            Button("进入翻页模式 (\(tmuxPrefix.label) [)") {
+                                onSendTmuxSequence([tmuxPrefix.byte, UInt8(ascii: "[")])
+                            }
+                            Button("退出翻页模式 (q)") {
+                                onSendRawBytes([UInt8(ascii: "q")])
+                            }
+                            Button("面板全屏切换 (\(tmuxPrefix.label) z)") {
+                                onSendTmuxSequence([tmuxPrefix.byte, UInt8(ascii: "z")])
+                            }
+                            Button("左右分屏 (\(tmuxPrefix.label) %)") {
+                                onSendTmuxSequence([tmuxPrefix.byte, UInt8(ascii: "%")])
+                            }
+                            Button("上下分屏 (\(tmuxPrefix.label) \")") {
+                                onSendTmuxSequence([tmuxPrefix.byte, UInt8(ascii: "\"")])
+                            }
                         }
-                        Divider()
-                        Button("下一个窗口 (Ctrl+B n)") {
-                            onSendTmuxSequence([0x02, UInt8(ascii: "n")])
-                        }
-                        Button("上一个窗口 (Ctrl+B p)") {
-                            onSendTmuxSequence([0x02, UInt8(ascii: "p")])
-                        }
-                        Button("新建窗口 (Ctrl+B c)") {
-                            onSendTmuxSequence([0x02, UInt8(ascii: "c")])
-                        }
-                        Button("面板全屏切换 (Ctrl+B z)") {
-                            onSendTmuxSequence([0x02, UInt8(ascii: "z")])
-                        }
-                        Divider()
-                        Button("分离会话 (Ctrl+B d)") {
-                            onSendTmuxSequence([0x02, UInt8(ascii: "d")])
+
+                        Section("会话控制") {
+                            Button("分离会话 (\(tmuxPrefix.label) d)") {
+                                onSendTmuxSequence([tmuxPrefix.byte, UInt8(ascii: "d")])
+                            }
+                            Button("发送字面 Ctrl+D (EOF)") {
+                                if tmuxPrefix == .ctrlD {
+                                    // tmux.conf: bind C-d send-prefix
+                                    onSendTmuxSequence([0x04, 0x04])
+                                } else {
+                                    onSendRawBytes([0x04])
+                                }
+                            }
                         }
                     } label: {
                         HStack(spacing: 4) {
@@ -68,7 +99,6 @@ struct AgentComposerBar: View {
                     }
 
                     controlChip("⌫") { onSendRawBytes([0x7F]) }
-                    controlChip("Ctrl+D") { onSendRawBytes([0x04]) }
                     controlChip("Ctrl+L") { onSendRawBytes([0x0C]) }
                     controlChip("Enter", tint: AppTheme.accentGreen) { onSendRawBytes([0x0D]) }
                 }
@@ -113,6 +143,33 @@ struct AgentComposerBar: View {
                 .padding(.bottom, 8)
                 .background(AppTheme.surface)
             }
+        }
+    }
+
+    private func sendPreviousWindow() {
+        if tmuxPrefix == .ctrlD {
+            // bind -n M-l previous-window
+            onSendTmuxSequence([0x1B, UInt8(ascii: "l")])
+        } else {
+            onSendTmuxSequence([tmuxPrefix.byte, UInt8(ascii: "p")])
+        }
+    }
+
+    private func sendNextWindow() {
+        if tmuxPrefix == .ctrlD {
+            // bind -n M-r next-window
+            onSendTmuxSequence([0x1B, UInt8(ascii: "r")])
+        } else {
+            onSendTmuxSequence([tmuxPrefix.byte, UInt8(ascii: "n")])
+        }
+    }
+
+    private func sendNewWindow() {
+        if tmuxPrefix == .ctrlD {
+            // bind -n M-c new-window
+            onSendTmuxSequence([0x1B, UInt8(ascii: "c")])
+        } else {
+            onSendTmuxSequence([tmuxPrefix.byte, UInt8(ascii: "c")])
         }
     }
 

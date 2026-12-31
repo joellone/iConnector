@@ -13,6 +13,7 @@ final class TerminalSessionRecord: Identifiable {
     var fixedDimensions: (cols: Int, rows: Int)?
     var keepAliveInterval: Int
     var autoCommand: String
+    var tmuxPrefix: TmuxPrefixKey
     var hostname: String
     var port: Int
     var username: String
@@ -38,6 +39,7 @@ final class TerminalSessionRecord: Identifiable {
         self.fixedDimensions = host.effectiveFixedDimensions
         self.keepAliveInterval = host.keepAliveInterval
         self.autoCommand = host.autoCommand
+        self.tmuxPrefix = host.tmuxPrefix
         self.hostname = host.hostname
         self.port = host.port
         self.username = host.username
@@ -53,6 +55,7 @@ final class TerminalSessionRecord: Identifiable {
             fontSize: CGFloat(host.fontSize),
             fixedDimensions: host.effectiveFixedDimensions
         )
+        canvas.tmuxPrefixByte = host.tmuxPrefix.byte
         self.manager = manager
         self.canvasView = canvas
 
@@ -82,6 +85,8 @@ final class TerminalSessionRecord: Identifiable {
         authType = host.authType
         sshKeyID = host.sshKeyID
         autoCommand = host.autoCommand
+        tmuxPrefix = host.tmuxPrefix
+        canvasView.tmuxPrefixByte = host.tmuxPrefix.byte
         keepAliveInterval = host.keepAliveInterval
     }
 
@@ -112,6 +117,11 @@ final class TerminalSessionRecord: Identifiable {
     func applyTheme(_ newThemeID: String) {
         themeID = newThemeID
         canvasView.applyAppearance(theme: TerminalTheme.byID(newThemeID), fontSize: CGFloat(fontSize))
+    }
+
+    func applyTmuxPrefix(_ newPrefix: TmuxPrefixKey) {
+        tmuxPrefix = newPrefix
+        canvasView.tmuxPrefixByte = newPrefix.byte
     }
 
     func applyFontSize(_ newSize: Double) {

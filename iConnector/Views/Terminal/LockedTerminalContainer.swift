@@ -77,6 +77,7 @@ final class LockedTerminalCanvasView: UIView, UIScrollViewDelegate, UIGestureRec
     var onAdaptiveSizeChanged: ((Int, Int) -> Void)?
     var onCanvasReady: ((Int, Int) -> Void)?
     var onTmuxScrollModeChanged: ((Bool) -> Void)?
+    var tmuxPrefixByte: UInt8 = TmuxPrefixKey.ctrlD.byte
 
     private let scrollView = UIScrollView()
     private let terminalView = TerminalView(frame: CGRect(x: 0, y: 0, width: 720, height: 640))
@@ -477,13 +478,13 @@ final class LockedTerminalCanvasView: UIView, UIScrollViewDelegate, UIGestureRec
             return
         }
 
-        // 否则无缝自动走 tmux Copy Mode（Ctrl+B [ + 方向键滚动）
+        // 否则无缝自动走 tmux Copy Mode（<prefix> [ + 方向键滚动）
         if !inFallbackTmuxCopyMode {
             // 仅在向上翻看历史时自动进入 copy-mode
             guard isScrollUp else { return }
             inFallbackTmuxCopyMode = true
             pendingCopyModeReady = true
-            onSendBytes?([0x02, UInt8(ascii: "[")])
+            onSendBytes?([tmuxPrefixByte, UInt8(ascii: "[")])
             onTmuxScrollModeChanged?(true)
 
             let lineMoves = steps * 3

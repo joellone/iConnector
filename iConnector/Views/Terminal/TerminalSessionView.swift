@@ -68,6 +68,7 @@ struct TerminalSessionView: View {
                 draftText: $record.draftText,
                 directKeyboardMode: $record.directKeyboardMode,
                 isConnected: record.manager.state.isConnected,
+                tmuxPrefix: record.tmuxPrefix,
                 onSendPrompt: { text in
                     record.sendPromptHandlingTmuxScroll(text)
                 },
@@ -180,6 +181,25 @@ struct TerminalSessionView: View {
                     updateFontSize(min(18, record.fontSize + 1))
                 } label: {
                     Label("增大字号 (\(Int(record.fontSize))pt)", systemImage: "textformat.size.larger")
+                }
+
+                Menu("tmux 前缀键 (\(record.tmuxPrefix.label))") {
+                    ForEach(TmuxPrefixKey.allCases) { key in
+                        Button {
+                            record.applyTmuxPrefix(key)
+                            if let host {
+                                host.tmuxPrefix = key
+                                try? modelContext.save()
+                            }
+                        } label: {
+                            HStack {
+                                Text(key.label)
+                                if key == record.tmuxPrefix {
+                                    Image(systemName: "checkmark")
+                                }
+                            }
+                        }
+                    }
                 }
 
                 Menu("配色主题") {
