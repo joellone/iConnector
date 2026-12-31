@@ -1,0 +1,422 @@
+import Foundation
+import Observation
+import Citadel
+import Crypto
+import NIO
+import NIOCore
+import NIOSSH
+import NIOTransportServices
+import Network
+
+enum SSHConnectionState: Equatable {
+    case idle
+    case connecting
+    case connected
+    case disconnected(String?)
+    case failed(String)
+
+    var isConnected: Bool {
+        if case .connected = self { return true }
+        return false
+    }
+
+    var statusText: String {
+        switch self {
+        case .idle: return "未连接"
+        case .connecting: return "连接中..."
+        case .connected: return "已连接"
+        case .disconnected(let reason):
+            if let reason, !reason.isEmpty { return "已断开：\(reason)" }
+            return "已断开"
+        case .failed(let message):
+            return "连接失败：\(message)"
+        }
+    }
+}
+
+struct SSHConnectProfile: Sendable {
+    let hostID: UUID
+    let alias: String
+    let hostname: String
+    let port: Int
+    let username: String
+    let authType: SSHAuthType
+    let sshKeyID: UUID?
+    let keepAliveInterval: Int
+    let autoCommand: String
+    let isResolutionLocked: Bool
+    let initialCols: Int
+    let initialRows: Int
+}
+
+/// 将 Swift Concurrency Task 固定调度到指定 NIO EventLoop，
+/// 满足 Citadel `SSHClient.connect(on:settings:)` 内部 `pipeline.syncOperations` 的 EventLoop 线程要求。
+private final class EventLoopTaskExecutor: TaskExecutor, @unchecked Sendable {
+    let eventLoop: EventLoop
+
+    init(eventLoop: EventLoop) {
+        self.eventLoop = eventLoop
+    }
+
+    func enqueue(_ job: consuming ExecutorJob) {
+        let unownedJob = UnownedJob(job)
+        eventLoop.execute {
+            unownedJob.runSynchronously(on: self.asUnownedTaskExecutor())
+        }
+    }
+}
+
+@MainActor
+@Observable
+final class SSHSessionManager {
+    private(set) var state: SSHConnectionState = .idle
+    private(set) var currentCols: Int = 100
+    private(set) var currentRows: Int = 40
+    private(set) var isResolutionLocked: Bool = true
+
+    var onOutputBytes: (([UInt8]) -> Void)?
+
+    private var client: SSHClient?
+    private var stdinWriter: TTYStdinWriter?
+    private var sessionTask: Task<Void, Never>?
+    private var lastProfile: SSHConnectProfile?
+    private var lastSentSize: (cols: Int, rows: Int)?
+    private var activeTsnetForwardID: Int64?
+
+    func connect(profile: SSHConnectProfile) {
+        disconnect()
+        lastProfile = profile
+        isResolutionLocked = profile.isResolutionLocked
+        currentCols = max(20, profile.initialCols)
+        currentRows = max(10, profile.initialRows)
+        lastSentSize = (currentCols, currentRows)
+        state = .connecting
+
+        sessionTask = Task { [weak self] in
+            guard let self else { return }
+            await self.runSession(profile: profile)
+        }
+    }
+
+    func reconnect() {
+        guard let profile = lastProfile else { return }
+        let updated = SSHConnectProfile(
+            hostID: profile.hostID,
+            alias: profile.alias,
+            hostname: profile.hostname,
+            port: profile.port,
+            username: profile.username,
+            authType: profile.authType,
+            sshKeyID: profile.sshKeyID,
+            keepAliveInterval: profile.keepAliveInterval,
+            autoCommand: profile.autoCommand,
+            isResolutionLocked: isResolutionLocked,
+            initialCols: currentCols,
+            initialRows: currentRows
+        )
+        connect(profile: updated)
+    }
+
+    func disconnect() {
+        sessionTask?.cancel()
+        sessionTask = nil
+        stdinWriter = nil
+        if let fwdID = activeTsnetForwardID {
+            activeTsnetForwardID = nil
+            EmbeddedTailscaleManager.shared.closeForward(id: fwdID)
+        }
+        let activeClient = client
+        client = nil
+        if let activeClient {
+            Task.detached {
+                try? await activeClient.close()
+            }
+        }
+        if state.isConnected || state == .connecting {
+            state = .disconnected("已手动断开")
+        }
+    }
+
+    func sendRawBytes(_ bytes: [UInt8]) {
+        guard !bytes.isEmpty, let writer = stdinWriter else { return }
+        let buffer = ByteBuffer(bytes: bytes)
+        Task.detached {
+            try? await writer.write(buffer)
+        }
+    }
+
+    func sendRawString(_ text: String) {
+        sendRawBytes(Array(text.utf8))
+    }
+
+    /// 专为 AI Agent（如 Antigravity）优化的文本发送方法：
+    /// 使用原生输入法编辑完整中文/多行 Prompt 后一次性发送，可选 Bracketed Paste 防止中途换行误提交。
+    func sendComposedPrompt(
+        _ text: String,
+        useBracketedPaste: Bool = true,
+        appendEnter: Bool = true
+    ) {
+        guard let writer = stdinWriter else { return }
+        let normalized = text
+            .replacingOccurrences(of: "\r\n", with: "\n")
+            .replacingOccurrences(of: "\r", with: "\n")
+
+        Task.detached {
+            if !normalized.isEmpty {
+                if useBracketedPaste && normalized.contains("\n") {
+                    let payload = "\u{1B}[200~" + normalized + "\u{1B}[201~"
+                    try? await writer.write(ByteBuffer(string: payload))
+                } else {
+                    try? await writer.write(ByteBuffer(string: normalized))
+                }
+            }
+            if appendEnter {
+                if !normalized.isEmpty {
+                    try? await Task.sleep(for: .milliseconds(30))
+                }
+                try? await writer.write(ByteBuffer(bytes: [0x0D]))
+            }
+        }
+    }
+
+    /// 仅在非锁定模式下发送 SIGWINCH / window-change，彻底杜绝 Agent 重连或弹键盘时反复刷屏。
+    func requestResizeIfAllowed(cols: Int, rows: Int) {
+        guard !isResolutionLocked else { return }
+        guard cols >= 20, rows >= 10 else { return }
+        if let last = lastSentSize, last.cols == cols && last.rows == rows {
+            return
+        }
+        currentCols = cols
+        currentRows = rows
+        lastSentSize = (cols, rows)
+
+        guard let writer = stdinWriter else { return }
+        Task.detached {
+            try? await writer.changeSize(cols: cols, rows: rows, pixelWidth: 0, pixelHeight: 0)
+        }
+    }
+
+    /// 强制手动同步一次 PTY 尺寸（供用户主动在菜单里点“同步尺寸”时使用）。
+    func forceSyncSize(cols: Int, rows: Int) {
+        guard cols >= 20, rows >= 10 else { return }
+        currentCols = cols
+        currentRows = rows
+        lastSentSize = (cols, rows)
+        guard let writer = stdinWriter else { return }
+        Task.detached {
+            try? await writer.changeSize(cols: cols, rows: rows, pixelWidth: 0, pixelHeight: 0)
+        }
+    }
+
+    // MARK: - Private Connection Lifecycle
+
+    private enum PreparedCredential: Sendable {
+        case ed25519(username: String, key: Curve25519.Signing.PrivateKey)
+        case rsa(username: String, key: String, passphrase: Data?)
+        case password(username: String, password: String)
+
+        func makeAuthMethod() -> SSHAuthenticationMethod {
+            switch self {
+            case .ed25519(let username, let key):
+                return .ed25519(username: username, privateKey: key)
+            case .rsa(let username, let keyString, let passphrase):
+                if let rsaKey = try? Insecure.RSA.PrivateKey(sshRsa: keyString, decryptionKey: passphrase) {
+                    return .rsa(username: username, privateKey: rsaKey)
+                }
+                return .passwordBased(username: username, password: "")
+            case .password(let username, let password):
+                return .passwordBased(username: username, password: password)
+            }
+        }
+    }
+
+    private func runSession(profile: SSHConnectProfile) async {
+        do {
+            let credential = try prepareCredential(for: profile)
+            let targetCols = max(20, profile.initialCols)
+            let targetRows = max(10, profile.initialRows)
+
+            var dialHost = profile.hostname
+            var dialPort = profile.port
+
+            let useEmbeddedTsnet = EmbeddedTailscaleManager.shared.isEnabled && Self.shouldRouteViaEmbeddedTailscale(hostname: profile.hostname)
+            if useEmbeddedTsnet {
+                emitLocalNotice("正在通过内置 Tailscale (tsnet，兼容 Shadowrocket) 建立加密通道 -> \(profile.hostname):\(profile.port)...\r\n")
+                let forward = try await EmbeddedTailscaleManager.shared.openForward(
+                    host: profile.hostname,
+                    port: profile.port
+                )
+                self.activeTsnetForwardID = forward.id
+                dialHost = "127.0.0.1"
+                dialPort = forward.localPort
+            } else {
+                emitLocalNotice("正在通过系统网络栈连接 \(profile.username)@\(profile.hostname):\(profile.port) (\(targetCols)×\(targetRows))...\r\n")
+            }
+
+            let tcpOptions = NWProtocolTCP.Options()
+            tcpOptions.noDelay = true
+            tcpOptions.enableKeepalive = true
+            tcpOptions.keepaliveIdle = max(10, profile.keepAliveInterval)
+            tcpOptions.keepaliveInterval = 10
+            tcpOptions.keepaliveCount = 6
+
+            let bootstrap = NIOTSConnectionBootstrap(group: NIOTSEventLoopGroup.singleton)
+                .connectTimeout(.seconds(20))
+                .channelOption(ChannelOptions.autoRead, value: false)
+                .tcpOptions(tcpOptions)
+
+            let channel = try await bootstrap.connect(host: dialHost, port: dialPort).get()
+
+            var settings = SSHClientSettings(
+                host: profile.hostname,
+                port: profile.port,
+                authenticationMethod: { credential.makeAuthMethod() },
+                hostKeyValidator: .acceptAnything()
+            )
+            settings.algorithms = .all
+            settings.connectTimeout = .seconds(20)
+
+            let sshClient = try await Self.attachSSHClient(on: channel, settings: settings)
+            self.client = sshClient
+
+            if Task.isCancelled {
+                try? await sshClient.close()
+                return
+            }
+
+            sshClient.onDisconnect { [weak self] in
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    if self.state.isConnected {
+                        self.stdinWriter = nil
+                        self.state = .disconnected("远端连接已关闭")
+                    }
+                }
+            }
+
+            let ptyRequest = SSHChannelRequestEvent.PseudoTerminalRequest(
+                wantReply: true,
+                term: "xterm-256color",
+                terminalCharacterWidth: targetCols,
+                terminalRowHeight: targetRows,
+                terminalPixelWidth: 0,
+                terminalPixelHeight: 0,
+                terminalModes: .init([
+                    .ECHO: 1,
+                    .VERASE: 0x7F
+                ])
+            )
+
+            try await sshClient.withPTY(ptyRequest) { inbound, outbound in
+                await MainActor.run {
+                    self.stdinWriter = outbound
+                    self.state = .connected
+                }
+
+                let trimmedAutoCmd = profile.autoCommand.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !trimmedAutoCmd.isEmpty {
+                    Task.detached {
+                        try? await Task.sleep(for: .milliseconds(350))
+                        try? await outbound.write(ByteBuffer(string: trimmedAutoCmd + "\r"))
+                    }
+                }
+
+                for try await output in inbound {
+                    if Task.isCancelled { break }
+                    let buffer: ByteBuffer
+                    switch output {
+                    case .stdout(let out): buffer = out
+                    case .stderr(let err): buffer = err
+                    }
+                    if let bytes = buffer.getBytes(at: buffer.readerIndex, length: buffer.readableBytes), !bytes.isEmpty {
+                        await MainActor.run {
+                            self.onOutputBytes?(bytes)
+                        }
+                    }
+                }
+            }
+
+            if !Task.isCancelled {
+                stdinWriter = nil
+                if let fwdID = activeTsnetForwardID {
+                    activeTsnetForwardID = nil
+                    EmbeddedTailscaleManager.shared.closeForward(id: fwdID)
+                }
+                state = .disconnected("会话已结束")
+            }
+        } catch is CancellationError {
+            // 手动断开或重连触发的取消
+        } catch {
+            stdinWriter = nil
+            if let fwdID = activeTsnetForwardID {
+                activeTsnetForwardID = nil
+                EmbeddedTailscaleManager.shared.closeForward(id: fwdID)
+            }
+            let friendly = describeError(error, profile: profile)
+            emitLocalNotice("\r\n\u{1B}[31m[连接错误] \(friendly)\u{1B}[0m\r\n")
+            state = .failed(friendly)
+        }
+    }
+
+    private static func shouldRouteViaEmbeddedTailscale(hostname: String) -> Bool {
+        let lower = hostname.lowercased()
+        // 100.64.0.0/10 Tailscale CGNAT 网段、.ts.net MagicDNS 域名，或无点号的 MagicDNS 短主机名（如 my-server）
+        if lower.hasPrefix("100.") || lower.hasSuffix(".ts.net") || !lower.contains(".") {
+            return true
+        }
+        return false
+    }
+
+    nonisolated private static func attachSSHClient(
+        on channel: Channel,
+        settings: SSHClientSettings
+    ) async throws -> SSHClient {
+        try await withTaskExecutorPreference(EventLoopTaskExecutor(eventLoop: channel.eventLoop)) {
+            channel.eventLoop.execute {
+                _ = channel.setOption(ChannelOptions.autoRead, value: true)
+                channel.read()
+            }
+            return try await SSHClient.connect(on: channel, settings: settings)
+        }
+    }
+
+    private func prepareCredential(for profile: SSHConnectProfile) throws -> PreparedCredential {
+        switch profile.authType {
+        case .privateKey:
+            guard let keyID = profile.sshKeyID,
+                  let rawKey = KeychainService.shared.loadPrivateKey(keyID: keyID) else {
+                throw SSHKeyServiceError.parseFailed("未选择或未找到对应的 SSH 私钥，请先在“私钥库”中导入。")
+            }
+            let passphrase = KeychainService.shared.loadKeyPassphrase(keyID: keyID)
+            let normalized = SSHKeyService.normalizeKeyText(rawKey)
+            let detectedType = try SSHKeyDetection.detectPrivateKeyType(from: normalized)
+            let passphraseData = (passphrase?.isEmpty == false) ? passphrase?.data(using: .utf8) : nil
+
+            switch detectedType {
+            case .ed25519:
+                let key = try Curve25519.Signing.PrivateKey(sshEd25519: normalized, decryptionKey: passphraseData)
+                return .ed25519(username: profile.username, key: key)
+            case .rsa:
+                _ = try Insecure.RSA.PrivateKey(sshRsa: normalized, decryptionKey: passphraseData)
+                return .rsa(username: profile.username, key: normalized, passphrase: passphraseData)
+            default:
+                throw SSHKeyServiceError.unsupportedKeyFormat(detectedType.description)
+            }
+        case .password:
+            let password = KeychainService.shared.loadHostPassword(hostID: profile.hostID) ?? ""
+            return .password(username: profile.username, password: password)
+        }
+    }
+
+    private func emitLocalNotice(_ text: String) {
+        onOutputBytes?(Array(text.utf8))
+    }
+
+    private func describeError(_ error: Error, profile: SSHConnectProfile) -> String {
+        let raw = error.localizedDescription
+        if raw.localizedCaseInsensitiveContains("timed out") || raw.localizedCaseInsensitiveContains("timeout") {
+            return "连接超时，请确认 iPhone 上的 Tailscale 已开启且 \(profile.hostname):\(profile.port) 可达。"
+        }
+        return raw
+    }
+}

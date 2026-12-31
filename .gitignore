@@ -1,0 +1,9 @@
+.DS_Store
+.build/
+.derivedData/
+.spm-packages/
+TsnetBridge/.build-ios/
+Frameworks/TsnetBridge.xcframework/
+*.xcuserdata/
+xcuserdata/
+DerivedData/

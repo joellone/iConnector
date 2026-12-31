@@ -1,0 +1,45 @@
+import SwiftUI
+import SwiftData
+
+@main
+struct iConnectorApp: App {
+    private let container: ModelContainer
+    @State private var sessionStore = SessionStore()
+
+    init() {
+        do {
+            let container = try ModelContainer(for: ServerHost.self, SSHKeyItem.self)
+            self.container = container
+            Self.seedInitialDataIfNeeded(context: container.mainContext)
+        } catch {
+            fatalError("Failed to initialize ModelContainer: \(error)")
+        }
+    }
+
+    var body: some Scene {
+        WindowGroup {
+            HostListView()
+                .environment(sessionStore)
+                .preferredColorScheme(.dark)
+        }
+        .modelContainer(container)
+    }
+
+    @MainActor
+    private static func seedInitialDataIfNeeded(context: ModelContext) {
+        let keyCount = (try? context.fetchCount(FetchDescriptor<SSHKeyItem>())) ?? 0
+        guard keyCount == 0 else { return }
+
+        let generated = SSHKeyService.generateEd25519Key(comment: "iConnector-iOS")
+        let keyItem = SSHKeyItem(
+            name: "iConnector-Ed25519",
+            keyType: "ED25519",
+            publicKeyOpenSSH: generated.publicKeyOpenSSH,
+            fingerprint: generated.fingerprint,
+            hasPassphrase: false
+        )
+        try? KeychainService.shared.savePrivateKey(generated.privateKeyOpenSSH, keyID: keyItem.id)
+        context.insert(keyItem)
+        try? context.save()
+    }
+}
