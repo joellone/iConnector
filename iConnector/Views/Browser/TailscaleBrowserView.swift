@@ -3,9 +3,16 @@ import SwiftData
 import WebKit
 import Network
 
+enum BrowserProxyMode: String, CaseIterable {
+    case httpConnect = "HTTP CONNECT"
+    case socks5 = "SOCKS5"
+}
+
 @MainActor
 @Observable
 final class BrowserController: NSObject, WKNavigationDelegate, WKUIDelegate {
+    private static let dataStoreUUID = UUID(uuidString: "E6B1F8D0-7C2A-4D88-9F11-8B5D9E1C2A01")!
+
     var addressInput: String = ""
     private(set) var currentURLString: String = ""
     private(set) var pageTitle: String = ""
@@ -15,12 +22,14 @@ final class BrowserController: NSObject, WKNavigationDelegate, WKUIDelegate {
     private(set) var canGoForward: Bool = false
     private(set) var lastError: String?
     private(set) var activeProxyPort: Int = 0
+    private(set) var proxyMode: BrowserProxyMode = .httpConnect
     var useDesktopMode: Bool = false
 
     /// 跨 Tab / 从终端打开链接时的全局路由
     var selectedMainTab: RootTab = .hosts
 
     private(set) var webView: WKWebView?
+    private var configuredProxyMode: BrowserProxyMode?
     private var observations: [NSKeyValueObservation] = []
 
     var hasActivePage: Bool {
@@ -49,7 +58,7 @@ final class BrowserController: NSObject, WKNavigationDelegate, WKUIDelegate {
         }
     }
 
-    func ensureWebViewConfigured() async {
+    func ensureWebViewConfigured(forceRebuild: Bool = false) async {
         let tsManager = EmbeddedTailscaleManager.shared
         var desiredPort = 0
 
@@ -61,7 +70,7 @@ final class BrowserController: NSObject, WKNavigationDelegate, WKUIDelegate {
             }
         }
 
-        if webView != nil && activeProxyPort == desiredPort {
+        if !forceRebuild, webView != nil, activeProxyPort == desiredPort, configuredProxyMode == proxyMode {
             return
         }
 
@@ -69,10 +78,18 @@ final class BrowserController: NSObject, WKNavigationDelegate, WKUIDelegate {
         config.allowsInlineMediaPlayback = true
         config.defaultWebpagePreferences.allowsContentJavaScript = true
 
-        let dataStore = WKWebsiteDataStore.default()
+        // 使用独立持久化 DataStore（非 .default()），避免默认网络进程缓存旧直连连接池导致 proxyConfigurations 不生效
+        let dataStore = WKWebsiteDataStore(forIdentifier: Self.dataStoreUUID)
         if desiredPort > 0, let nwPort = NWEndpoint.Port(rawValue: UInt16(desiredPort)) {
             let endpoint = NWEndpoint.hostPort(host: .ipv4(.loopback), port: nwPort)
-            let proxyConfig = ProxyConfiguration(socksv5Proxy: endpoint)
+            var proxyConfig: ProxyConfiguration
+            switch proxyMode {
+            case .httpConnect:
+                proxyConfig = ProxyConfiguration(httpCONNECTProxy: endpoint, tlsOptions: nil)
+            case .socks5:
+                proxyConfig = ProxyConfiguration(socksv5Proxy: endpoint)
+            }
+            proxyConfig.allowFailover = false
             dataStore.proxyConfigurations = [proxyConfig]
         } else {
             dataStore.proxyConfigurations = []
@@ -116,6 +133,20 @@ final class BrowserController: NSObject, WKNavigationDelegate, WKUIDelegate {
 
         self.webView = wv
         self.activeProxyPort = desiredPort
+        self.configuredProxyMode = proxyMode
+    }
+
+    func switchProxyMode(to mode: BrowserProxyMode) {
+        guard proxyMode != mode else { return }
+        proxyMode = mode
+        let target = currentURLString
+        Task { @MainActor in
+            await ensureWebViewConfigured(forceRebuild: true)
+            if !target.isEmpty, let url = URL(string: target) {
+                lastError = nil
+                webView?.load(URLRequest(url: url))
+            }
+        }
     }
 
     func toggleDesktopMode() {
@@ -157,7 +188,7 @@ final class BrowserController: NSObject, WKNavigationDelegate, WKUIDelegate {
 
     func clearWebsiteData() {
         let types = WKWebsiteDataStore.allWebsiteDataTypes()
-        WKWebsiteDataStore.default().removeData(ofTypes: types, modifiedSince: .distantPast) {}
+        WKWebsiteDataStore(forIdentifier: Self.dataStoreUUID).removeData(ofTypes: types, modifiedSince: .distantPast) {}
     }
 
     static func normalizeURL(_ input: String) -> URL? {
@@ -223,7 +254,7 @@ final class BrowserController: NSObject, WKNavigationDelegate, WKUIDelegate {
     private func handleLoadError(_ error: Error) {
         let nsError = error as NSError
         if nsError.code == NSURLErrorCancelled { return }
-        lastError = error.localizedDescription
+        lastError = "\(nsError.localizedDescription) (\(nsError.domain) \(nsError.code))"
     }
 }
 
@@ -294,6 +325,9 @@ struct TailscaleBrowserView: View {
     @State private var tsManager = EmbeddedTailscaleManager.shared
     @State private var keepAliveManager = BackgroundKeepAliveManager.shared
     @State private var showingSettings = false
+    @State private var showingDiagnostics = false
+    @State private var diagnosticReport = ""
+    @State private var isDiagnosing = false
     @State private var selectedPeerForPorts: TsnetPeer?
     @State private var customPortText = "3000"
     @FocusState private var isAddressFocused: Bool
@@ -349,6 +383,15 @@ struct TailscaleBrowserView: View {
                         .foregroundStyle(AppTheme.textPrimary)
                         .lineLimit(2)
                     Spacer()
+                    Button("诊断") {
+                        runDiagnostics()
+                    }
+                    .font(.system(size: 11, weight: .bold))
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 4)
+                    .background(AppTheme.accentBlue, in: Capsule())
+
                     Button("重试") {
                         browser.reloadOrStop()
                     }
@@ -387,6 +430,9 @@ struct TailscaleBrowserView: View {
         .sheet(item: $selectedPeerForPorts) { peer in
             peerPortPickerSheet(peer: peer)
                 .presentationDetents([.medium])
+        }
+        .sheet(isPresented: $showingDiagnostics) {
+            diagnosticsSheet
         }
     }
 
@@ -482,7 +528,7 @@ struct TailscaleBrowserView: View {
                             .font(.headline)
                             .foregroundStyle(AppTheme.textPrimary)
                         Text(browser.activeProxyPort > 0
-                             ? "共享内置 tsnet 通道（本地代理 :\(browser.activeProxyPort)），兼容 Shadowrocket"
+                             ? "共享内置 tsnet 通道（\(browser.proxyMode.rawValue) :\(browser.activeProxyPort)），兼容 Shadowrocket"
                              : "等待内置 Tailscale 代理就绪…")
                             .font(.caption)
                             .foregroundStyle(AppTheme.textSecondary)
@@ -760,6 +806,28 @@ struct TailscaleBrowserView: View {
 
                 Divider()
 
+                Menu("代理模式（当前：\(browser.proxyMode.rawValue)）") {
+                    ForEach(BrowserProxyMode.allCases, id: \.self) { mode in
+                        Button {
+                            browser.switchProxyMode(to: mode)
+                        } label: {
+                            if browser.proxyMode == mode {
+                                Label(mode.rawValue, systemImage: "checkmark")
+                            } else {
+                                Text(mode.rawValue)
+                            }
+                        }
+                    }
+                }
+
+                Button {
+                    runDiagnostics()
+                } label: {
+                    Label("通道连通性诊断", systemImage: "stethoscope")
+                }
+
+                Divider()
+
                 Button(role: .destructive) {
                     browser.clearWebsiteData()
                 } label: {
@@ -800,5 +868,66 @@ struct TailscaleBrowserView: View {
             modelContext.insert(bm)
         }
         try? modelContext.save()
+    }
+
+    private func runDiagnostics() {
+        showingDiagnostics = true
+        isDiagnosing = true
+        let targetURL = browser.currentURLString.isEmpty ? browser.addressInput : browser.currentURLString
+        let proxyModeLabel = browser.proxyMode.rawValue
+        let lastErr = browser.lastError ?? "(none)"
+        Task {
+            let goReport = await tsManager.diagnoseURL(targetURL)
+            let logs = await tsManager.fetchLogs()
+            let recentLogs = logs.split(separator: "\n").suffix(15).joined(separator: "\n")
+            diagnosticReport = """
+            WebView ProxyMode: \(proxyModeLabel) (port=\(browser.activeProxyPort))
+            WebView LastError: \(lastErr)
+            --- tsnet 探测 ---
+            \(goReport)
+            --- 最近日志 ---
+            \(recentLogs)
+            """
+            isDiagnosing = false
+        }
+    }
+
+    private var diagnosticsSheet: some View {
+        NavigationStack {
+            ScrollView {
+                if isDiagnosing {
+                    VStack(spacing: 12) {
+                        ProgressView()
+                            .tint(AppTheme.accentGreen)
+                        Text("正在通过 tsnet 探测子网路由与目标连通性…")
+                            .font(.subheadline)
+                            .foregroundStyle(AppTheme.textSecondary)
+                    }
+                    .frame(maxWidth: .infinity)
+                    .padding(.top, 48)
+                } else {
+                    Text(diagnosticReport)
+                        .font(.system(size: 12, design: .monospaced))
+                        .foregroundStyle(AppTheme.textPrimary)
+                        .textSelection(.enabled)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(16)
+                }
+            }
+            .background(AppTheme.background.ignoresSafeArea())
+            .navigationTitle("通道连通性诊断")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("关闭") { showingDiagnostics = false }
+                }
+                ToolbarItem(placement: .primaryAction) {
+                    Button("复制") {
+                        UIPasteboard.general.string = diagnosticReport
+                    }
+                    .disabled(isDiagnosing || diagnosticReport.isEmpty)
+                }
+            }
+        }
     }
 }

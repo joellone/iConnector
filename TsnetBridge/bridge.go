@@ -6,14 +6,18 @@ package main
 import "C"
 
 import (
+	"bufio"
 	"context"
+	"crypto/tls"
 	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net"
+	"net/http"
 	"net/netip"
+	"net/url"
 	"os"
 	"strconv"
 	"strings"
@@ -77,9 +81,22 @@ var (
 	socksPort     int
 	socksCancel   context.CancelFunc
 
+	routeAllApplied atomic.Bool
+	proxyConnCount  atomic.Int64
+	proxyStatsMu    sync.Mutex
+	proxyLastTarget string
+	proxyLastResult string
+
 	logMu   sync.Mutex
 	logRing []string
 )
+
+func recordProxyResult(target, result string) {
+	proxyStatsMu.Lock()
+	proxyLastTarget = target
+	proxyLastResult = result
+	proxyStatsMu.Unlock()
+}
 
 func appendLog(format string, args ...any) {
 	msg := fmt.Sprintf("[%s] %s", time.Now().Format("15:04:05"), fmt.Sprintf(format, args...))
@@ -169,13 +186,14 @@ func tsnet_start(stateDirC *C.char, hostnameC *C.char, authKeyC *C.char) *C.char
 
 	server = srv
 	localClient = lc
+	routeAllApplied.Store(false)
 	mu.Unlock()
 
 	appendLog("tsnet server started (hostname=%s)", hostname)
 
-	// 开启接收子网路由（RouteAll = true，等价于 tailscale set --accept-routes），
+	// 同步开启接收子网路由（RouteAll = true，等价于 tailscale set --accept-routes），
 	// 使内置浏览器和 SSH 可访问 Tailnet 节点广播的内网子网（如 192.168.x.x / 10.x.x.x）。
-	go enableSubnetRoutes(ctx, lc)
+	enableSubnetRoutes(ctx, lc)
 
 	// Watch IPN bus in background to capture AuthURL promptly and auto-trigger interactive login when needed.
 	go watchBus(ctx, lc, authKey != "")
@@ -184,9 +202,12 @@ func tsnet_start(stateDirC *C.char, hostnameC *C.char, authKeyC *C.char) *C.char
 }
 
 func enableSubnetRoutes(ctx context.Context, lc *local.Client) {
+	if lc == nil || ctx == nil {
+		return
+	}
 	callCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
-	_, err := lc.EditPrefs(callCtx, &ipn.MaskedPrefs{
+	prefs, err := lc.EditPrefs(callCtx, &ipn.MaskedPrefs{
 		Prefs: ipn.Prefs{
 			RouteAll: true,
 		},
@@ -195,7 +216,8 @@ func enableSubnetRoutes(ctx context.Context, lc *local.Client) {
 	if err != nil {
 		appendLog("enable RouteAll (subnet routes) error: %v", err)
 	} else {
-		appendLog("RouteAll enabled (accepting Tailnet subnet routes)")
+		routeAllApplied.Store(prefs != nil && prefs.RouteAll)
+		appendLog("RouteAll applied: %v (accepting Tailnet subnet routes)", prefs != nil && prefs.RouteAll)
 	}
 }
 
@@ -499,13 +521,13 @@ func tsnet_ensure_socks_proxy() *C.char {
 	socksCancel = cancel
 	mu.Unlock()
 
-	appendLog("local SOCKS5 proxy listening on 127.0.0.1:%d", tcpAddr.Port)
-	go serveSocks5Loop(ctx, ln)
+	appendLog("local dual-protocol proxy (HTTP CONNECT + SOCKS5) listening on 127.0.0.1:%d", tcpAddr.Port)
+	go serveProxyLoop(ctx, ln)
 
 	return jsonCString(socksProxyResponse{Port: tcpAddr.Port})
 }
 
-func serveSocks5Loop(ctx context.Context, ln net.Listener) {
+func serveProxyLoop(ctx context.Context, ln net.Listener) {
 	defer func() {
 		_ = ln.Close()
 		mu.Lock()
@@ -521,27 +543,188 @@ func serveSocks5Loop(ctx context.Context, ln net.Listener) {
 		conn, err := ln.Accept()
 		if err != nil {
 			if !errors.Is(err, net.ErrClosed) {
-				appendLog("socks5 accept error: %v", err)
+				appendLog("proxy accept error: %v", err)
 			}
 			return
 		}
-		go handleSocks5Conn(ctx, conn)
+		go handleProxyConn(ctx, conn)
 	}
 }
 
-func handleSocks5Conn(parentCtx context.Context, client net.Conn) {
+func handleProxyConn(parentCtx context.Context, client net.Conn) {
 	defer client.Close()
+	proxyConnCount.Add(1)
 	_ = client.SetDeadline(time.Now().Add(15 * time.Second))
 
+	br := bufio.NewReader(client)
+	firstByte, err := br.Peek(1)
+	if err != nil {
+		return
+	}
+
+	if firstByte[0] == 0x05 {
+		handleSocks5Conn(parentCtx, client, br)
+	} else {
+		handleHTTPProxyConn(parentCtx, client, br)
+	}
+}
+
+func relayBidirectional(ctx context.Context, a, b net.Conn) {
+	type closeWriter interface {
+		CloseWrite() error
+	}
+
+	var wg sync.WaitGroup
+	wg.Add(2)
+
+	copyDir := func(dst, src net.Conn) {
+		defer wg.Done()
+		_, _ = io.Copy(dst, src)
+		if cw, ok := dst.(closeWriter); ok {
+			_ = cw.CloseWrite()
+		}
+	}
+
+	go copyDir(b, a)
+	go copyDir(a, b)
+
+	done := make(chan struct{})
+	go func() {
+		wg.Wait()
+		close(done)
+	}()
+
+	select {
+	case <-ctx.Done():
+	case <-done:
+	}
+}
+
+type bufferedConn struct {
+	net.Conn
+	r *bufio.Reader
+}
+
+func (bc *bufferedConn) Read(p []byte) (int, error) {
+	return bc.r.Read(p)
+}
+
+func (bc *bufferedConn) CloseWrite() error {
+	if cw, ok := bc.Conn.(interface{ CloseWrite() error }); ok {
+		return cw.CloseWrite()
+	}
+	return nil
+}
+
+func handleHTTPProxyConn(parentCtx context.Context, client net.Conn, br *bufio.Reader) {
+	req, err := http.ReadRequest(br)
+	if err != nil {
+		appendLog("http proxy read request error: %v", err)
+		return
+	}
+
+	_ = client.SetDeadline(time.Time{})
+
+	if strings.EqualFold(req.Method, http.MethodConnect) {
+		targetAddr := req.Host
+		if !strings.Contains(targetAddr, ":") {
+			targetAddr = net.JoinHostPort(targetAddr, "443")
+		}
+		host, _, err := net.SplitHostPort(targetAddr)
+		if err != nil {
+			host = targetAddr
+		}
+
+		start := time.Now()
+		remote, routeUsed, err := dialSmartForBrowser(parentCtx, host, targetAddr)
+		if err != nil {
+			msg := fmt.Sprintf("CONNECT %s failed (%s, %dms): %v", targetAddr, routeUsed, time.Since(start).Milliseconds(), err)
+			appendLog("proxy %s", msg)
+			recordProxyResult(targetAddr, msg)
+			_, _ = io.WriteString(client, "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+			return
+		}
+		defer remote.Close()
+
+		okMsg := fmt.Sprintf("CONNECT %s ok via %s (%dms)", targetAddr, routeUsed, time.Since(start).Milliseconds())
+		appendLog("proxy %s", okMsg)
+		recordProxyResult(targetAddr, okMsg)
+
+		if _, err := io.WriteString(client, "HTTP/1.1 200 Connection Established\r\n\r\n"); err != nil {
+			return
+		}
+
+		var wrappedClient net.Conn = client
+		if br.Buffered() > 0 {
+			wrappedClient = &bufferedConn{Conn: client, r: br}
+		}
+		relayBidirectional(parentCtx, wrappedClient, remote)
+		return
+	}
+
+	// Plain HTTP forward proxy fallback (e.g. GET http://host/path HTTP/1.1)
+	hostPort := req.URL.Host
+	if hostPort == "" {
+		hostPort = req.Host
+	}
+	if hostPort == "" {
+		_, _ = io.WriteString(client, "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+		return
+	}
+	targetAddr := hostPort
+	if !strings.Contains(targetAddr, ":") {
+		if strings.EqualFold(req.URL.Scheme, "https") {
+			targetAddr = net.JoinHostPort(targetAddr, "443")
+		} else {
+			targetAddr = net.JoinHostPort(targetAddr, "80")
+		}
+	}
+	host, _, err := net.SplitHostPort(targetAddr)
+	if err != nil {
+		host = hostPort
+	}
+
+	start := time.Now()
+	remote, routeUsed, err := dialSmartForBrowser(parentCtx, host, targetAddr)
+	if err != nil {
+		msg := fmt.Sprintf("HTTP %s %s failed (%s, %dms): %v", req.Method, targetAddr, routeUsed, time.Since(start).Milliseconds(), err)
+		appendLog("proxy %s", msg)
+		recordProxyResult(targetAddr, msg)
+		_, _ = io.WriteString(client, "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+		return
+	}
+	defer remote.Close()
+
+	okMsg := fmt.Sprintf("HTTP %s %s ok via %s (%dms)", req.Method, targetAddr, routeUsed, time.Since(start).Milliseconds())
+	appendLog("proxy %s", okMsg)
+	recordProxyResult(targetAddr, okMsg)
+
+	req.Header.Del("Proxy-Connection")
+	req.Header.Del("Proxy-Authorization")
+	req.RequestURI = ""
+	req.URL.Scheme = ""
+	req.URL.Host = ""
+	if err := req.Write(remote); err != nil {
+		return
+	}
+
+	var wrappedClient net.Conn = client
+	if br.Buffered() > 0 {
+		wrappedClient = &bufferedConn{Conn: client, r: br}
+	}
+	relayBidirectional(parentCtx, wrappedClient, remote)
+}
+
+func handleSocks5Conn(parentCtx context.Context, client net.Conn, br *bufio.Reader) {
 	// 1. Greeting: VER, NMETHODS, METHODS...
 	var hdr [2]byte
-	if _, err := io.ReadFull(client, hdr[:]); err != nil || hdr[0] != 0x05 {
+	if _, err := io.ReadFull(br, hdr[:]); err != nil || hdr[0] != 0x05 {
 		return
 	}
 	nMethods := int(hdr[1])
 	if nMethods > 0 {
 		methods := make([]byte, nMethods)
-		if _, err := io.ReadFull(client, methods); err != nil {
+		if _, err := io.ReadFull(br, methods); err != nil {
 			return
 		}
 	}
@@ -552,7 +735,7 @@ func handleSocks5Conn(parentCtx context.Context, client net.Conn) {
 
 	// 2. Request: VER, CMD, RSV, ATYP, DST.ADDR, DST.PORT
 	var req [4]byte
-	if _, err := io.ReadFull(client, req[:]); err != nil || req[0] != 0x05 {
+	if _, err := io.ReadFull(br, req[:]); err != nil || req[0] != 0x05 {
 		return
 	}
 	if req[1] != 0x01 { // Only CONNECT
@@ -564,23 +747,23 @@ func handleSocks5Conn(parentCtx context.Context, client net.Conn) {
 	switch req[3] {
 	case 0x01: // IPv4
 		var ip [4]byte
-		if _, err := io.ReadFull(client, ip[:]); err != nil {
+		if _, err := io.ReadFull(br, ip[:]); err != nil {
 			return
 		}
 		host = net.IP(ip[:]).String()
 	case 0x03: // Domain
 		var lenBuf [1]byte
-		if _, err := io.ReadFull(client, lenBuf[:]); err != nil {
+		if _, err := io.ReadFull(br, lenBuf[:]); err != nil {
 			return
 		}
 		domain := make([]byte, int(lenBuf[0]))
-		if _, err := io.ReadFull(client, domain); err != nil {
+		if _, err := io.ReadFull(br, domain); err != nil {
 			return
 		}
 		host = string(domain)
 	case 0x04: // IPv6
 		var ip [16]byte
-		if _, err := io.ReadFull(client, ip[:]); err != nil {
+		if _, err := io.ReadFull(br, ip[:]); err != nil {
 			return
 		}
 		host = net.IP(ip[:]).String()
@@ -590,7 +773,7 @@ func handleSocks5Conn(parentCtx context.Context, client net.Conn) {
 	}
 
 	var portBuf [2]byte
-	if _, err := io.ReadFull(client, portBuf[:]); err != nil {
+	if _, err := io.ReadFull(br, portBuf[:]); err != nil {
 		return
 	}
 	port := int(binary.BigEndian.Uint16(portBuf[:]))
@@ -599,61 +782,85 @@ func handleSocks5Conn(parentCtx context.Context, client net.Conn) {
 	// Clear handshake deadline before dialing target
 	_ = client.SetDeadline(time.Time{})
 
-	remote, err := dialSmartForBrowser(parentCtx, host, targetAddr)
+	start := time.Now()
+	remote, routeUsed, err := dialSmartForBrowser(parentCtx, host, targetAddr)
 	if err != nil {
-		appendLog("socks5 dial %s failed: %v", targetAddr, err)
+		msg := fmt.Sprintf("SOCKS5 %s failed (%s, %dms): %v", targetAddr, routeUsed, time.Since(start).Milliseconds(), err)
+		appendLog("proxy %s", msg)
+		recordProxyResult(targetAddr, msg)
 		_, _ = client.Write([]byte{0x05, 0x05, 0x00, 0x01, 0, 0, 0, 0, 0, 0})
 		return
 	}
 	defer remote.Close()
+
+	okMsg := fmt.Sprintf("SOCKS5 %s ok via %s (%dms)", targetAddr, routeUsed, time.Since(start).Milliseconds())
+	appendLog("proxy %s", okMsg)
+	recordProxyResult(targetAddr, okMsg)
 
 	// Success reply
 	if _, err := client.Write([]byte{0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0}); err != nil {
 		return
 	}
 
-	errCh := make(chan error, 2)
-	go func() {
-		_, e := io.Copy(remote, client)
-		errCh <- e
-	}()
-	go func() {
-		_, e := io.Copy(client, remote)
-		errCh <- e
-	}()
-
-	select {
-	case <-parentCtx.Done():
-	case <-errCh:
+	var wrappedClient net.Conn = client
+	if br.Buffered() > 0 {
+		wrappedClient = &bufferedConn{Conn: client, r: br}
 	}
+	relayBidirectional(parentCtx, wrappedClient, remote)
 }
 
-func dialSmartForBrowser(parentCtx context.Context, host string, targetAddr string) (net.Conn, error) {
+func dialSmartForBrowser(parentCtx context.Context, host string, targetAddr string) (net.Conn, string, error) {
 	mu.Lock()
 	srv := server
+	lc := localClient
+	ctx := runCtx
 	mu.Unlock()
 
-	dialCtx, cancel := context.WithTimeout(parentCtx, 20*time.Second)
-	defer cancel()
-
 	route := classifyBrowserHost(host)
-	directDialer := &net.Dialer{Timeout: 12 * time.Second, KeepAlive: 30 * time.Second}
+	directDialer := &net.Dialer{Timeout: 8 * time.Second, KeepAlive: 30 * time.Second}
+
+	if (route == "tsnet" || route == "tsnet_then_direct") && srv != nil && lc != nil && !routeAllApplied.Load() {
+		enableSubnetRoutes(ctx, lc)
+	}
 
 	switch route {
 	case "tsnet":
 		if srv == nil {
-			return nil, errors.New("内置 Tailscale 未启动")
+			return nil, "tsnet(not-started)", errors.New("内置 Tailscale 未启动")
 		}
-		return srv.Dial(dialCtx, "tcp", targetAddr)
+		tsCtx, cancel := context.WithTimeout(parentCtx, 22*time.Second)
+		defer cancel()
+		c, err := srv.Dial(tsCtx, "tcp", targetAddr)
+		return c, "tsnet", err
+
 	case "tsnet_then_direct":
+		var tsErr error
 		if srv != nil {
-			if c, err := srv.Dial(dialCtx, "tcp", targetAddr); err == nil {
-				return c, nil
+			tsCtx, cancel := context.WithTimeout(parentCtx, 18*time.Second)
+			c, err := srv.Dial(tsCtx, "tcp", targetAddr)
+			cancel()
+			if err == nil {
+				return c, "tsnet(subnet)", nil
 			}
+			tsErr = err
+			appendLog("tsnet subnet dial %s failed: %v; falling back to direct", targetAddr, err)
 		}
-		return directDialer.DialContext(dialCtx, "tcp", targetAddr)
+		dirCtx, cancel := context.WithTimeout(parentCtx, 6*time.Second)
+		defer cancel()
+		c, dirErr := directDialer.DialContext(dirCtx, "tcp", targetAddr)
+		if dirErr == nil {
+			return c, "direct(fallback)", nil
+		}
+		if tsErr != nil {
+			return nil, "tsnet+direct", fmt.Errorf("tsnet: %v | direct: %v", tsErr, dirErr)
+		}
+		return nil, "direct", dirErr
+
 	default:
-		return directDialer.DialContext(dialCtx, "tcp", targetAddr)
+		dirCtx, cancel := context.WithTimeout(parentCtx, 12*time.Second)
+		defer cancel()
+		c, err := directDialer.DialContext(dirCtx, "tcp", targetAddr)
+		return c, "direct", err
 	}
 }
 
@@ -732,6 +939,133 @@ func stopLocked() {
 	runCtx = nil
 	lastAuthURL = ""
 	loginStarted = false
+}
+
+//export tsnet_diagnose_url
+func tsnet_diagnose_url(urlC *C.char) *C.char {
+	rawURL := strings.TrimSpace(C.GoString(urlC))
+	var b strings.Builder
+
+	mu.Lock()
+	srv := server
+	lc := localClient
+	ctx := runCtx
+	pPort := socksPort
+	mu.Unlock()
+
+	proxyStatsMu.Lock()
+	lastTarget := proxyLastTarget
+	lastResult := proxyLastResult
+	proxyStatsMu.Unlock()
+
+	fmt.Fprintf(&b, "LocalProxyPort: %d\n", pPort)
+	fmt.Fprintf(&b, "ProxyHitCount: %d\n", proxyConnCount.Load())
+	if lastTarget != "" {
+		fmt.Fprintf(&b, "LastProxyReq: %s -> %s\n", lastTarget, lastResult)
+	}
+
+	if srv == nil || lc == nil || ctx == nil {
+		b.WriteString("tsnet: NOT STARTED\n")
+		return C.CString(b.String())
+	}
+
+	callCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	prefs, pErr := lc.GetPrefs(callCtx)
+	st, sErr := lc.Status(callCtx)
+	cancel()
+
+	if pErr != nil {
+		fmt.Fprintf(&b, "PrefsError: %v\n", pErr)
+	} else if prefs != nil {
+		fmt.Fprintf(&b, "Prefs.RouteAll: %v\n", prefs.RouteAll)
+	}
+
+	if sErr != nil {
+		fmt.Fprintf(&b, "StatusError: %v\n", sErr)
+	} else if st != nil {
+		selfIP := ""
+		if st.Self != nil && len(st.Self.TailscaleIPs) > 0 {
+			selfIP = st.Self.TailscaleIPs[0].String()
+		}
+		fmt.Fprintf(&b, "BackendState: %s | SelfIP: %s\n", st.BackendState, selfIP)
+		var routes []string
+		for _, p := range st.Peer {
+			if p == nil || p.PrimaryRoutes == nil || p.PrimaryRoutes.IsNil() {
+				continue
+			}
+			for _, r := range p.PrimaryRoutes.All() {
+				routes = append(routes, fmt.Sprintf("%s via %s(online=%v)", r.String(), p.HostName, p.Online))
+			}
+		}
+		if len(routes) == 0 {
+			b.WriteString("SubnetRoutes: (none visible)\n")
+		} else {
+			fmt.Fprintf(&b, "SubnetRoutes: %s\n", strings.Join(routes, ", "))
+		}
+	}
+
+	if rawURL != "" {
+		if !strings.Contains(rawURL, "://") {
+			rawURL = "http://" + rawURL
+		}
+		parsed, err := url.Parse(rawURL)
+		if err != nil {
+			fmt.Fprintf(&b, "URLParseError: %v\n", err)
+		} else {
+			host := parsed.Hostname()
+			port := parsed.Port()
+			if port == "" {
+				if strings.EqualFold(parsed.Scheme, "https") {
+					port = "443"
+				} else {
+					port = "80"
+				}
+			}
+			targetAddr := net.JoinHostPort(host, port)
+			fmt.Fprintf(&b, "Target: %s (classify=%s)\n", targetAddr, classifyBrowserHost(host))
+
+			// Direct tsnet TCP dial test
+			t0 := time.Now()
+			dCtx, dCancel := context.WithTimeout(ctx, 12*time.Second)
+			conn, dErr := srv.Dial(dCtx, "tcp", targetAddr)
+			dCancel()
+			if dErr != nil {
+				fmt.Fprintf(&b, "tsnet TCP Dial: FAIL (%dms) %v\n", time.Since(t0).Milliseconds(), dErr)
+			} else {
+				_ = conn.Close()
+				fmt.Fprintf(&b, "tsnet TCP Dial: OK (%dms)\n", time.Since(t0).Milliseconds())
+
+				// Live HTTP probe via tsnet
+				t1 := time.Now()
+				hc := &http.Client{
+					Timeout: 10 * time.Second,
+					Transport: &http.Transport{
+						DialContext: func(c context.Context, network, addr string) (net.Conn, error) {
+							return srv.Dial(c, network, addr)
+						},
+						TLSClientConfig: &tls.Config{InsecureSkipVerify: true},
+					},
+					CheckRedirect: func(req *http.Request, via []*http.Request) error {
+						return http.ErrUseLastResponse
+					},
+				}
+				resp, hErr := hc.Get(parsed.String())
+				if hErr != nil {
+					fmt.Fprintf(&b, "tsnet HTTP GET: FAIL (%dms) %v\n", time.Since(t1).Milliseconds(), hErr)
+				} else {
+					loc := resp.Header.Get("Location")
+					_ = resp.Body.Close()
+					if loc != "" {
+						fmt.Fprintf(&b, "tsnet HTTP GET: %s (%dms) -> Location: %s\n", resp.Status, time.Since(t1).Milliseconds(), loc)
+					} else {
+						fmt.Fprintf(&b, "tsnet HTTP GET: %s (%dms)\n", resp.Status, time.Since(t1).Milliseconds())
+					}
+				}
+			}
+		}
+	}
+
+	return C.CString(b.String())
 }
 
 //export tsnet_get_logs

@@ -240,6 +240,18 @@ final class EmbeddedTailscaleManager {
         }.value
     }
 
+    func diagnoseURL(_ urlString: String) async -> String {
+        await Task.detached(priority: .userInitiated) {
+            let cURL = strdup(urlString)
+            defer { free(cURL) }
+            guard let ptr = tsnet_diagnose_url(cURL) else {
+                return "tsnet_diagnose_url returned nil"
+            }
+            defer { tsnet_free_string(ptr) }
+            return String(cString: ptr)
+        }.value
+    }
+
     /// 等待内置 Tailscale 就绪并打开一条仅本 App 进程可见的 `127.0.0.1:<port> -> target` 加密转发通道。
     func openForward(host: String, port: Int) async throws -> (id: Int64, localPort: Int) {
         if !hasStartedEngine {
