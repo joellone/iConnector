@@ -4,6 +4,8 @@ struct AgentComposerBar: View {
     @Binding var draftText: String
     @Binding var directKeyboardMode: Bool
     let isConnected: Bool
+    let isReconnecting: Bool
+    let pendingPromptCount: Int
     let tmuxPrefix: TmuxPrefixKey
 
     let onSendPrompt: (String) -> Void
@@ -110,7 +112,11 @@ struct AgentComposerBar: View {
             // 第二行：原生 iOS 中文/语音多行输入栏（对话模式时显示）
             if !directKeyboardMode {
                 HStack(alignment: .bottom, spacing: 8) {
-                    TextField("输入中文 / 语音听写发给 Agent…", text: $draftText, axis: .vertical)
+                    TextField(
+                        isReconnecting ? "重连中，输入后将自动发送…" : "输入中文 / 语音听写发给 Agent…",
+                        text: $draftText,
+                        axis: .vertical
+                    )
                         .lineLimit(1...5)
                         .font(.system(size: 15))
                         .foregroundStyle(AppTheme.textPrimary)
@@ -126,16 +132,28 @@ struct AgentComposerBar: View {
                     Button {
                         sendCurrentDraft()
                     } label: {
-                        Image(systemName: draftText.isEmpty ? "return" : "arrow.up")
-                            .font(.system(size: 16, weight: .bold))
-                            .foregroundStyle(isConnected ? Color.black : AppTheme.textMuted)
-                            .frame(width: 38, height: 38)
-                            .background(
-                                isConnected ? AppTheme.accentGreen : AppTheme.surfaceElevated,
-                                in: Circle()
-                            )
+                        ZStack(alignment: .topTrailing) {
+                            Image(systemName: draftText.isEmpty ? "return" : "arrow.up")
+                                .font(.system(size: 16, weight: .bold))
+                                .foregroundStyle((isConnected || isReconnecting) ? Color.black : AppTheme.textMuted)
+                                .frame(width: 38, height: 38)
+                                .background(
+                                    isConnected
+                                        ? AppTheme.accentGreen
+                                        : (isReconnecting ? AppTheme.accentAmber : AppTheme.surfaceElevated),
+                                    in: Circle()
+                                )
+                            if pendingPromptCount > 0 {
+                                Text("\(pendingPromptCount)")
+                                    .font(.system(size: 10, weight: .bold))
+                                    .foregroundStyle(.white)
+                                    .padding(.horizontal, 5)
+                                    .padding(.vertical, 1)
+                                    .background(AppTheme.accentBlue, in: Capsule())
+                                    .offset(x: 4, y: -4)
+                            }
+                        }
                     }
-                    .disabled(!isConnected)
                     .accessibilityLabel(draftText.isEmpty ? "发送回车" : "发送文本")
                 }
                 .padding(.horizontal, 10)

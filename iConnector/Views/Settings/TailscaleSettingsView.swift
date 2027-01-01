@@ -9,6 +9,7 @@ struct TailscaleSettingsView: View {
     @Query private var existingHosts: [ServerHost]
 
     @Bindable var tsManager: EmbeddedTailscaleManager
+    @Bindable var keepAliveManager: BackgroundKeepAliveManager
 
     @State private var authKeyInput = ""
     @State private var showAuthKeySection = false
@@ -166,6 +167,28 @@ struct TailscaleSettingsView: View {
                     }
                 }
 
+                Section {
+                    Picker("后台静默保活时长", selection: $keepAliveManager.keepAliveOption) {
+                        ForEach(BackgroundKeepAliveOption.allCases) { option in
+                            Text(option.label).tag(option)
+                        }
+                    }
+
+                    Toggle(isOn: $keepAliveManager.autoRestoreLastSession) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("重开 App 自动恢复上次会话")
+                            Text("划掉退出后再次打开时，自动连回上次的服务器")
+                                .font(.caption)
+                                .foregroundStyle(AppTheme.textSecondary)
+                        }
+                    }
+                    .tint(AppTheme.accentGreen)
+                } header: {
+                    Text("后台保活与无感重连")
+                } footer: {
+                    Text("切后台时播放零音量静音轨（不会打断音乐或通话）保持 Tailscale 与 SSH 在线，超时后自动停止省电；超过时长断开后，切回前台也会自动静默重连。")
+                }
+
                 Section("维护与日志") {
                     Button {
                         tsManager.refreshStatusNow()
@@ -206,7 +229,7 @@ struct TailscaleSettingsView: View {
             }
             .scrollContentBackground(.hidden)
             .background(AppTheme.background)
-            .navigationTitle("内置 Tailscale")
+            .navigationTitle("连接与保活设置")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {

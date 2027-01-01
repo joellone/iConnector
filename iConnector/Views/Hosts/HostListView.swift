@@ -17,7 +17,9 @@ struct HostListView: View {
     @State private var showingKeyManager = false
     @State private var showingTailscaleSettings = false
     @State private var copiedPrimaryKey = false
+    @State private var hasAttemptedAutoRestore = false
     @State private var tsManager = EmbeddedTailscaleManager.shared
+    @State private var keepAliveManager = BackgroundKeepAliveManager.shared
 
     private var filteredHosts: [ServerHost] {
         let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -153,10 +155,11 @@ struct HostListView: View {
                 KeyManagerView()
             }
             .sheet(isPresented: $showingTailscaleSettings) {
-                TailscaleSettingsView(tsManager: tsManager)
+                TailscaleSettingsView(tsManager: tsManager, keepAliveManager: keepAliveManager)
             }
             .onAppear {
                 tsManager.startIfEnabled()
+                restoreLastSessionIfEnabled()
             }
             .fullScreenCover(item: $presentedSession) { record in
                 TerminalSessionView(
@@ -239,7 +242,7 @@ struct HostListView: View {
                         .fill(tsStatusDotColor)
                         .frame(width: 9, height: 9)
                     VStack(alignment: .leading, spacing: 1) {
-                        Text("内置 Tailscale（兼容小火箭）")
+                        Text("内置 Tailscale · 保活 \(keepAliveManager.keepAliveOption.shortLabel)")
                             .font(.system(size: 12, weight: .semibold))
                             .foregroundStyle(AppTheme.textPrimary)
                         Text(tsManager.shortStatusLabel)
@@ -363,6 +366,22 @@ struct HostListView: View {
     private func keyName(for host: ServerHost) -> String? {
         guard let keyID = host.sshKeyID else { return nil }
         return keys.first(where: { $0.id == keyID })?.name
+    }
+
+    private func restoreLastSessionIfEnabled() {
+        guard !hasAttemptedAutoRestore else { return }
+        hasAttemptedAutoRestore = true
+        guard keepAliveManager.autoRestoreLastSession,
+              presentedSession == nil,
+              let lastID = keepAliveManager.loadLastActiveHostID(),
+              let targetHost = hosts.first(where: { $0.id == lastID }) else {
+            return
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
+            if presentedSession == nil {
+                connect(to: targetHost)
+            }
+        }
     }
 
     private func connect(to host: ServerHost) {

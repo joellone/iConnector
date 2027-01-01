@@ -168,13 +168,23 @@ final class TerminalSessionRecord: Identifiable {
 final class SessionStore {
     private(set) var sessions: [TerminalSessionRecord] = []
 
+    var hasAnySession: Bool {
+        !sessions.isEmpty
+    }
+
     func session(for hostID: UUID) -> TerminalSessionRecord? {
         sessions.first(where: { $0.hostID == hostID })
     }
 
     func openOrReuseSession(for host: ServerHost) -> TerminalSessionRecord {
+        BackgroundKeepAliveManager.shared.saveLastActiveHostID(host.id)
         if let existing = session(for: host.id) {
             existing.syncMetadata(from: host)
+            if case .disconnected = existing.manager.state {
+                existing.manager.reconnect(silent: true)
+            } else if case .failed = existing.manager.state {
+                existing.manager.reconnect(silent: true)
+            }
             return existing
         }
         let record = TerminalSessionRecord(host: host)
@@ -186,6 +196,13 @@ final class SessionStore {
         guard let index = sessions.firstIndex(where: { $0.hostID == hostID }) else { return }
         let removed = sessions.remove(at: index)
         removed.closeAndTearDown()
+
+        if BackgroundKeepAliveManager.shared.loadLastActiveHostID() == hostID {
+            BackgroundKeepAliveManager.shared.saveLastActiveHostID(sessions.first?.hostID)
+        }
+        if sessions.isEmpty {
+            BackgroundKeepAliveManager.shared.stopKeepingAlive()
+        }
     }
 
     func closeAllSessions() {
@@ -193,6 +210,21 @@ final class SessionStore {
         sessions.removeAll()
         for record in all {
             record.closeAndTearDown()
+        }
+        BackgroundKeepAliveManager.shared.saveLastActiveHostID(nil)
+        BackgroundKeepAliveManager.shared.stopKeepingAlive()
+    }
+
+    func handleAppDidEnterBackground() {
+        BackgroundKeepAliveManager.shared.handleDidEnterBackground(hasActiveSessions: !sessions.isEmpty)
+    }
+
+    func handleAppDidBecomeActive() {
+        let elapsed = BackgroundKeepAliveManager.shared.handleDidBecomeActive()
+        EmbeddedTailscaleManager.shared.startIfEnabled()
+        guard !sessions.isEmpty else { return }
+        for record in sessions {
+            record.manager.probeAndRecoverIfNeeded(backgroundElapsed: elapsed)
         }
     }
 }

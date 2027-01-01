@@ -20,6 +20,11 @@ enum SSHConnectionState: Equatable {
         return false
     }
 
+    var isConnecting: Bool {
+        if case .connecting = self { return true }
+        return false
+    }
+
     var statusText: String {
         switch self {
         case .idle: return "未连接"
@@ -73,32 +78,46 @@ final class SSHSessionManager {
     private(set) var currentCols: Int = 100
     private(set) var currentRows: Int = 40
     private(set) var isResolutionLocked: Bool = true
+    private(set) var isSilentReconnecting: Bool = false
+    private(set) var connectionHint: String = ""
+    private(set) var pendingPromptCount: Int = 0
 
     var onOutputBytes: (([UInt8]) -> Void)?
+
+    private struct QueuedPrompt {
+        let text: String
+        let useBracketedPaste: Bool
+        let appendEnter: Bool
+    }
 
     private var client: SSHClient?
     private var stdinWriter: TTYStdinWriter?
     private var sessionTask: Task<Void, Never>?
+    private var heartbeatTask: Task<Void, Never>?
+    private var probeTask: Task<Void, Never>?
     private var lastProfile: SSHConnectProfile?
     private var lastSentSize: (cols: Int, rows: Int)?
     private var activeTsnetForwardID: Int64?
+    private var pendingPrompts: [QueuedPrompt] = []
 
-    func connect(profile: SSHConnectProfile) {
-        disconnect()
+    func connect(profile: SSHConnectProfile, silent: Bool = false) {
+        cancelRunningTasks(markDisconnected: false)
         lastProfile = profile
         isResolutionLocked = profile.isResolutionLocked
         currentCols = max(20, profile.initialCols)
         currentRows = max(10, profile.initialRows)
         lastSentSize = (currentCols, currentRows)
+        isSilentReconnecting = silent
+        connectionHint = silent ? "自动重连中..." : "正在连接..."
         state = .connecting
 
         sessionTask = Task { [weak self] in
             guard let self else { return }
-            await self.runSession(profile: profile)
+            await self.runSession(profile: profile, silent: silent)
         }
     }
 
-    func reconnect() {
+    func reconnect(silent: Bool = false) {
         guard let profile = lastProfile else { return }
         let updated = SSHConnectProfile(
             hostID: profile.hostID,
@@ -114,13 +133,58 @@ final class SSHSessionManager {
             initialCols: currentCols,
             initialRows: currentRows
         )
-        connect(profile: updated)
+        connect(profile: updated, silent: silent)
     }
 
     func disconnect() {
+        pendingPrompts.removeAll()
+        pendingPromptCount = 0
+        isSilentReconnecting = false
+        connectionHint = ""
+        cancelRunningTasks(markDisconnected: true)
+    }
+
+    /// 切回前台时调用：检测连接是否已断开或进入“僵尸半开态”，必要时静默无缝重连。
+    func probeAndRecoverIfNeeded(backgroundElapsed: TimeInterval) {
+        guard lastProfile != nil else { return }
+
+        switch state {
+        case .connecting:
+            return
+        case .disconnected, .failed:
+            reconnect(silent: true)
+            return
+        case .idle:
+            return
+        case .connected:
+            guard let activeClient = client, activeClient.isConnected, stdinWriter != nil else {
+                reconnect(silent: true)
+                return
+            }
+            // 短暂切出去（< 15s）且后台保活正常，无需额外探活
+            guard backgroundElapsed >= 15 else { return }
+
+            probeTask?.cancel()
+            probeTask = Task { [weak self] in
+                guard let self else { return }
+                let alive = await Self.probeSSHClientAlive(activeClient, timeoutSeconds: 3)
+                guard !Task.isCancelled else { return }
+                if !alive {
+                    self.reconnect(silent: true)
+                }
+            }
+        }
+    }
+
+    private func cancelRunningTasks(markDisconnected: Bool) {
+        probeTask?.cancel()
+        probeTask = nil
+        heartbeatTask?.cancel()
+        heartbeatTask = nil
         sessionTask?.cancel()
         sessionTask = nil
         stdinWriter = nil
+
         if let fwdID = activeTsnetForwardID {
             activeTsnetForwardID = nil
             EmbeddedTailscaleManager.shared.closeForward(id: fwdID)
@@ -132,13 +196,17 @@ final class SSHSessionManager {
                 try? await activeClient.close()
             }
         }
-        if state.isConnected || state == .connecting {
+        if markDisconnected && (state.isConnected || state == .connecting) {
             state = .disconnected("已手动断开")
         }
     }
 
     func sendRawBytes(_ bytes: [UInt8]) {
-        guard !bytes.isEmpty, let writer = stdinWriter else { return }
+        guard !bytes.isEmpty else { return }
+        guard let writer = stdinWriter else {
+            if case .disconnected = state { reconnect(silent: true) }
+            return
+        }
         let buffer = ByteBuffer(bytes: bytes)
         Task.detached {
             try? await writer.write(buffer)
@@ -150,31 +218,68 @@ final class SSHSessionManager {
     }
 
     /// 专为 AI Agent（如 Antigravity）优化的文本发送方法：
-    /// 使用原生输入法编辑完整中文/多行 Prompt 后一次性发送，可选 Bracketed Paste 防止中途换行误提交。
+    /// 使用原生输入法编辑完整中文/多行 Prompt 后一次性发送；
+    /// 若正处于断线或自动重连中，自动暂存排队并在重连就绪瞬间发出。
     func sendComposedPrompt(
         _ text: String,
         useBracketedPaste: Bool = true,
         appendEnter: Bool = true
     ) {
-        guard let writer = stdinWriter else { return }
-        let normalized = text
+        guard let writer = stdinWriter, state.isConnected else {
+            pendingPrompts.append(QueuedPrompt(
+                text: text,
+                useBracketedPaste: useBracketedPaste,
+                appendEnter: appendEnter
+            ))
+            pendingPromptCount = pendingPrompts.count
+            if !state.isConnecting {
+                reconnect(silent: true)
+            }
+            return
+        }
+
+        writePrompt(
+            QueuedPrompt(text: text, useBracketedPaste: useBracketedPaste, appendEnter: appendEnter),
+            to: writer
+        )
+    }
+
+    private func writePrompt(_ prompt: QueuedPrompt, to writer: TTYStdinWriter) {
+        let normalized = prompt.text
             .replacingOccurrences(of: "\r\n", with: "\n")
             .replacingOccurrences(of: "\r", with: "\n")
 
         Task.detached {
             if !normalized.isEmpty {
-                if useBracketedPaste && normalized.contains("\n") {
+                if prompt.useBracketedPaste && normalized.contains("\n") {
                     let payload = "\u{1B}[200~" + normalized + "\u{1B}[201~"
                     try? await writer.write(ByteBuffer(string: payload))
                 } else {
                     try? await writer.write(ByteBuffer(string: normalized))
                 }
             }
-            if appendEnter {
+            if prompt.appendEnter {
                 if !normalized.isEmpty {
                     try? await Task.sleep(for: .milliseconds(30))
                 }
                 try? await writer.write(ByteBuffer(bytes: [0x0D]))
+            }
+        }
+    }
+
+    private func flushPendingPrompts(afterAutoCommand: Bool) {
+        guard !pendingPrompts.isEmpty, let writer = stdinWriter else { return }
+        let queued = pendingPrompts
+        pendingPrompts.removeAll()
+        pendingPromptCount = 0
+
+        Task { @MainActor in
+            if afterAutoCommand {
+                try? await Task.sleep(for: .milliseconds(700))
+            }
+            for item in queued {
+                self.writePrompt(item, to: writer)
+                try? await Task.sleep(for: .milliseconds(80))
             }
         }
     }
@@ -230,7 +335,7 @@ final class SSHSessionManager {
         }
     }
 
-    private func runSession(profile: SSHConnectProfile) async {
+    private func runSession(profile: SSHConnectProfile, silent: Bool) async {
         do {
             let credential = try prepareCredential(for: profile)
             let targetCols = max(20, profile.initialCols)
@@ -241,7 +346,10 @@ final class SSHSessionManager {
 
             let useEmbeddedTsnet = EmbeddedTailscaleManager.shared.isEnabled && Self.shouldRouteViaEmbeddedTailscale(hostname: profile.hostname)
             if useEmbeddedTsnet {
-                emitLocalNotice("1/2 正在通过内置 Tailscale (tsnet) 拨通 \(profile.hostname):\(profile.port)...\r\n")
+                connectionHint = silent ? "正在恢复 Tailscale 隧道..." : "1/2 拨通 Tailscale..."
+                if !silent {
+                    emitLocalNotice("1/2 正在通过内置 Tailscale (tsnet) 拨通 \(profile.hostname):\(profile.port)...\r\n")
+                }
                 let forward = try await EmbeddedTailscaleManager.shared.openForward(
                     host: profile.hostname,
                     port: profile.port
@@ -249,9 +357,15 @@ final class SSHSessionManager {
                 self.activeTsnetForwardID = forward.id
                 dialHost = "127.0.0.1"
                 dialPort = forward.localPort
-                emitLocalNotice("2/2 Tailscale 隧道已打通，正在进行 SSH 密钥握手 (\(targetCols)×\(targetRows))...\r\n")
+                connectionHint = silent ? "正在恢复 SSH 会话..." : "2/2 SSH 密钥握手..."
+                if !silent {
+                    emitLocalNotice("2/2 Tailscale 隧道已打通，正在进行 SSH 密钥握手 (\(targetCols)×\(targetRows))...\r\n")
+                }
             } else {
-                emitLocalNotice("正在通过系统网络栈连接 \(profile.username)@\(profile.hostname):\(profile.port) (\(targetCols)×\(targetRows))...\r\n")
+                connectionHint = silent ? "正在恢复 SSH 会话..." : "正在连接..."
+                if !silent {
+                    emitLocalNotice("正在通过系统网络栈连接 \(profile.username)@\(profile.hostname):\(profile.port) (\(targetCols)×\(targetRows))...\r\n")
+                }
             }
 
             let tcpOptions = NWProtocolTCP.Options()
@@ -290,6 +404,8 @@ final class SSHSessionManager {
                     guard let self else { return }
                     if self.state.isConnected {
                         self.stdinWriter = nil
+                        self.heartbeatTask?.cancel()
+                        self.heartbeatTask = nil
                         self.state = .disconnected("远端连接已关闭")
                     }
                 }
@@ -311,7 +427,10 @@ final class SSHSessionManager {
             try await sshClient.withPTY(ptyRequest) { inbound, outbound in
                 await MainActor.run {
                     self.stdinWriter = outbound
+                    self.isSilentReconnecting = false
+                    self.connectionHint = ""
                     self.state = .connected
+                    self.startBackgroundHeartbeat(client: sshClient, intervalSeconds: max(20, profile.keepAliveInterval))
                 }
 
                 let trimmedAutoCmd = profile.autoCommand.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -320,6 +439,10 @@ final class SSHSessionManager {
                         try? await Task.sleep(for: .milliseconds(350))
                         try? await outbound.write(ByteBuffer(string: trimmedAutoCmd + "\r"))
                     }
+                }
+
+                await MainActor.run {
+                    self.flushPendingPrompts(afterAutoCommand: !trimmedAutoCmd.isEmpty)
                 }
 
                 for try await output in inbound {
@@ -339,6 +462,10 @@ final class SSHSessionManager {
 
             if !Task.isCancelled {
                 stdinWriter = nil
+                heartbeatTask?.cancel()
+                heartbeatTask = nil
+                isSilentReconnecting = false
+                connectionHint = ""
                 if let fwdID = activeTsnetForwardID {
                     activeTsnetForwardID = nil
                     EmbeddedTailscaleManager.shared.closeForward(id: fwdID)
@@ -349,13 +476,60 @@ final class SSHSessionManager {
             // 手动断开或重连触发的取消
         } catch {
             stdinWriter = nil
+            heartbeatTask?.cancel()
+            heartbeatTask = nil
+            isSilentReconnecting = false
+            connectionHint = ""
             if let fwdID = activeTsnetForwardID {
                 activeTsnetForwardID = nil
                 EmbeddedTailscaleManager.shared.closeForward(id: fwdID)
             }
             let friendly = describeError(error, profile: profile)
-            emitLocalNotice("\r\n\u{1B}[31m[连接错误] \(friendly)\u{1B}[0m\r\n")
+            if !silent {
+                emitLocalNotice("\r\n\u{1B}[31m[连接错误] \(friendly)\u{1B}[0m\r\n")
+            }
             state = .failed(friendly)
+        }
+    }
+
+    private func startBackgroundHeartbeat(client: SSHClient, intervalSeconds: Int) {
+        heartbeatTask?.cancel()
+        let interval = max(25, intervalSeconds)
+        heartbeatTask = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(interval))
+                guard !Task.isCancelled, let self, self.state.isConnected else { return }
+                // 仅在开启后台保活期间发送极轻量的 SSH 协议探活，防止 NAT / DERP 中继空闲回收连接
+                if BackgroundKeepAliveManager.shared.isKeepingAliveInBackground {
+                    let alive = await Self.probeSSHClientAlive(client, timeoutSeconds: 5)
+                    if !alive && !Task.isCancelled && self.state.isConnected {
+                        self.state = .disconnected("后台连接已中断")
+                        return
+                    }
+                }
+            }
+        }
+    }
+
+    /// 独立的轻量 SSH 探活（不占用或干扰当前交互式 PTY 终端画面）。
+    private nonisolated static func probeSSHClientAlive(_ client: SSHClient, timeoutSeconds: Int) async -> Bool {
+        guard client.isConnected else { return false }
+        return await withTaskGroup(of: Bool.self) { group in
+            group.addTask {
+                do {
+                    _ = try await client.executeCommand("true", maxResponseSize: 1024)
+                    return true
+                } catch {
+                    return false
+                }
+            }
+            group.addTask {
+                try? await Task.sleep(for: .seconds(timeoutSeconds))
+                return false
+            }
+            let first = await group.next() ?? false
+            group.cancelAll()
+            return first
         }
     }
 

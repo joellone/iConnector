@@ -68,6 +68,8 @@ struct TerminalSessionView: View {
                 draftText: $record.draftText,
                 directKeyboardMode: $record.directKeyboardMode,
                 isConnected: record.manager.state.isConnected,
+                isReconnecting: record.manager.state.isConnecting,
+                pendingPromptCount: record.manager.pendingPromptCount,
                 tmuxPrefix: record.tmuxPrefix,
                 onSendPrompt: { text in
                     record.sendPromptHandlingTmuxScroll(text)
@@ -111,9 +113,15 @@ struct TerminalSessionView: View {
 
             VStack(alignment: .leading, spacing: 2) {
                 HStack(spacing: 6) {
-                    Circle()
-                        .fill(statusDotColor)
-                        .frame(width: 8, height: 8)
+                    if record.manager.state.isConnecting {
+                        ProgressView()
+                            .controlSize(.mini)
+                            .tint(AppTheme.accentAmber)
+                    } else {
+                        Circle()
+                            .fill(statusDotColor)
+                            .frame(width: 8, height: 8)
+                    }
                     Text(record.alias)
                         .font(.system(size: 15, weight: .semibold))
                         .foregroundStyle(AppTheme.textPrimary)
@@ -125,10 +133,14 @@ struct TerminalSessionView: View {
                     )
                 }
 
-                Text(record.connectionSubtitle)
-                    .font(.system(size: 11, design: .monospaced))
-                    .foregroundStyle(AppTheme.textSecondary)
-                    .lineLimit(1)
+                Text(
+                    record.manager.state.isConnecting && !record.manager.connectionHint.isEmpty
+                        ? record.manager.connectionHint
+                        : record.connectionSubtitle
+                )
+                .font(.system(size: 11, design: .monospaced))
+                .foregroundStyle(record.manager.state.isConnecting ? AppTheme.accentAmber : AppTheme.textSecondary)
+                .lineLimit(1)
             }
 
             Spacer(minLength: 4)

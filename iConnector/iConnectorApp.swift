@@ -3,6 +3,7 @@ import SwiftData
 
 @main
 struct iConnectorApp: App {
+    @Environment(\.scenePhase) private var scenePhase
     private let container: ModelContainer
     @State private var sessionStore = SessionStore()
 
@@ -23,6 +24,16 @@ struct iConnectorApp: App {
                 .preferredColorScheme(.dark)
         }
         .modelContainer(container)
+        .onChange(of: scenePhase) { _, newPhase in
+            switch newPhase {
+            case .background:
+                sessionStore.handleAppDidEnterBackground()
+            case .active:
+                sessionStore.handleAppDidBecomeActive()
+            default:
+                break
+            }
+        }
     }
 
     @MainActor
