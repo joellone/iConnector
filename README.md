@@ -5,6 +5,8 @@
 ## 核心特性
 
 - **内置 Tailscale 用户态网络栈（`tsnet`）**：在 App 进程内运行独立的 Tailscale 节点（不占用 iOS 系统 VPN 槽位），可与 **Shadowrocket** 等代理工具全天同时开启，无需服务器暴露公网 22 端口。
+- **共享 Tailscale 内置浏览器**：通过 `tsnet` 本地智能分流 SOCKS5 代理 + `WKWebsiteDataStore.proxyConfigurations`，在开着 Shadowrocket 时也能直接访问 Tailnet 内网 Web 服务（HTTP / HTTPS / WebSocket / 自签名证书），支持书签、Tailnet 服务器端口快捷打开，以及点击终端链接（含 `localhost` 自动映射）直接跳转。
+- **后台静默保活 & 无感自动重连**：支持可配置时长的静音后台保活（不打断音乐与通话）、切回前台自动探活、静默无缝重连、重连期间消息排队，以及重开 App 自动恢复上次会话。
 - **防刷屏固定 PTY 分辨率**：支持锁定固定终端尺寸（如 `100×40` / `80×40` / `120×45`），弹出键盘、切换界面或断线重连均不发送 `SIGWINCH`，避免 TUI Agent 反复重绘历史输出，支持双指缩放与屏宽自适应。
 - **Agent 友好双模式输入**：底部提供原生 iOS 多行中文/语音输入栏（支持 Bracketed Paste 一次发送），配合高频控制键（`ESC`、`Ctrl+C`、`Tab`、`⇧Tab`、方向键、`⌫`、`tmux` 快捷菜单），可一键切换“直连终端键盘”。
 - **双指 `tmux` 翻页手势**：双指平行上下滑动即可平滑翻页（自动兼容 `mouse on` 与默认 `Ctrl+B [` copy-mode），与双指缩放零冲突。

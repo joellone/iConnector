@@ -77,6 +77,7 @@ final class LockedTerminalCanvasView: UIView, UIScrollViewDelegate, UIGestureRec
     var onAdaptiveSizeChanged: ((Int, Int) -> Void)?
     var onCanvasReady: ((Int, Int) -> Void)?
     var onTmuxScrollModeChanged: ((Bool) -> Void)?
+    var onOpenLink: ((String) -> Void)?
     var tmuxPrefixByte: UInt8 = TmuxPrefixKey.ctrlD.byte
 
     private let scrollView = UIScrollView()
@@ -565,7 +566,9 @@ final class LockedTerminalCanvasView: UIView, UIScrollViewDelegate, UIGestureRec
     }
 
     func scrolled(source: TerminalView, position: Double) {}
-    func requestOpenLink(source: TerminalView, request: TerminalLinkRequest) {}
+    func requestOpenLink(source: TerminalView, request: TerminalLinkRequest) {
+        onOpenLink?(request.link)
+    }
     func bell(source: TerminalView) {}
 
     func clipboardCopy(source: TerminalView, content: Data) {

@@ -6,10 +6,11 @@ struct iConnectorApp: App {
     @Environment(\.scenePhase) private var scenePhase
     private let container: ModelContainer
     @State private var sessionStore = SessionStore()
+    @State private var browserController = BrowserController()
 
     init() {
         do {
-            let container = try ModelContainer(for: ServerHost.self, SSHKeyItem.self)
+            let container = try ModelContainer(for: ServerHost.self, SSHKeyItem.self, BrowserBookmark.self)
             self.container = container
             Self.seedInitialDataIfNeeded(context: container.mainContext)
         } catch {
@@ -19,8 +20,9 @@ struct iConnectorApp: App {
 
     var body: some Scene {
         WindowGroup {
-            HostListView()
+            RootTabView()
                 .environment(sessionStore)
+                .environment(browserController)
                 .preferredColorScheme(.dark)
         }
         .modelContainer(container)

@@ -5,6 +5,7 @@ struct TerminalSessionView: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.modelContext) private var modelContext
     @Environment(SessionStore.self) private var sessionStore
+    @Environment(BrowserController.self) private var browserController
 
     @Bindable var record: TerminalSessionRecord
     let host: ServerHost?
@@ -87,6 +88,14 @@ struct TerminalSessionView: View {
         }
         .background(AppTheme.background.ignoresSafeArea())
         .statusBarHidden(false)
+        .onAppear {
+            record.canvasView.onOpenLink = { link in
+                let targetURL = Self.rewriteLocalhostLinkIfNeeded(link, remoteHost: record.hostname)
+                record.detachKeyboardForMinimize()
+                browserController.openInBrowserTab(urlString: targetURL)
+                dismiss()
+            }
+        }
         .onChange(of: record.directKeyboardMode) { _, newValue in
             record.setDirectKeyboard(newValue)
         }
@@ -161,6 +170,14 @@ struct TerminalSessionView: View {
             }
 
             Menu {
+                Button {
+                    record.detachKeyboardForMinimize()
+                    browserController.selectedMainTab = .browser
+                    dismiss()
+                } label: {
+                    Label("打开内置 Tailscale 浏览器", systemImage: "safari")
+                }
+
                 Button {
                     record.manager.reconnect()
                 } label: {
@@ -306,6 +323,16 @@ struct TerminalSessionView: View {
         case .failed: return AppTheme.accentRed
         case .idle, .disconnected: return AppTheme.textMuted
         }
+    }
+
+    private static func rewriteLocalhostLinkIfNeeded(_ raw: String, remoteHost: String) -> String {
+        guard var components = URLComponents(string: raw),
+              let host = components.host?.lowercased(),
+              (host == "localhost" || host == "127.0.0.1" || host == "0.0.0.0") else {
+            return raw
+        }
+        components.host = remoteHost
+        return components.string ?? raw
     }
 
     private func updateFontSize(_ newValue: Double) {

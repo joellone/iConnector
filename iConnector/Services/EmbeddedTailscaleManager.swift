@@ -29,6 +29,11 @@ struct TsnetForwardPayload: Codable {
     let error: String?
 }
 
+struct TsnetSocksProxyPayload: Codable {
+    let port: Int?
+    let error: String?
+}
+
 enum EmbeddedTailscaleError: LocalizedError {
     case needsLogin
     case startFailed(String)
@@ -82,6 +87,7 @@ final class EmbeddedTailscaleManager {
     private(set) var lastError: String?
     private(set) var peers: [TsnetPeer] = []
     private(set) var isBusy: Bool = false
+    private(set) var socksProxyPort: Int = 0
 
     private var pollTask: Task<Void, Never>?
     private var hasStartedEngine = false
@@ -198,6 +204,7 @@ final class EmbeddedTailscaleManager {
                 self.selfIP = nil
                 self.peers = []
                 self.lastError = nil
+                self.socksProxyPort = 0
             }
         }
     }
@@ -220,6 +227,7 @@ final class EmbeddedTailscaleManager {
                 self.loginName = nil
                 self.peers = []
                 self.lastError = nil
+                self.socksProxyPort = 0
             }
         }
     }
@@ -282,6 +290,27 @@ final class EmbeddedTailscaleManager {
         Task.detached(priority: .utility) {
             tsnet_close_forward(id)
         }
+    }
+
+    /// 确保本地共享给内置浏览器（WKWebView）的智能分流 SOCKS5 代理已启动并返回端口号。
+    func ensureSocksProxyPort() async throws -> Int {
+        if isEnabled && !hasStartedEngine {
+            start(authKey: "")
+        }
+        if socksProxyPort > 0 {
+            return socksProxyPort
+        }
+        let response = await Task.detached(priority: .userInitiated) {
+            Self.callEnsureSocksProxy()
+        }.value
+        if let err = response.error, !err.isEmpty {
+            throw EmbeddedTailscaleError.forwardFailed(err)
+        }
+        guard let port = response.port, port > 0 else {
+            throw EmbeddedTailscaleError.forwardFailed("未返回有效的本地代理端口")
+        }
+        self.socksProxyPort = port
+        return port
     }
 
     // MARK: - Polling & State Mapping
@@ -379,6 +408,19 @@ final class EmbeddedTailscaleManager {
             return decoded
         }
         return TsnetForwardPayload(id: nil, port: nil, error: "无法解析转发响应")
+    }
+
+    private nonisolated static func callEnsureSocksProxy() -> TsnetSocksProxyPayload {
+        guard let ptr = tsnet_ensure_socks_proxy() else {
+            return TsnetSocksProxyPayload(port: nil, error: "tsnet_ensure_socks_proxy returned nil")
+        }
+        defer { tsnet_free_string(ptr) }
+        let json = String(cString: ptr)
+        if let data = json.data(using: .utf8),
+           let decoded = try? JSONDecoder().decode(TsnetSocksProxyPayload.self, from: data) {
+            return decoded
+        }
+        return TsnetSocksProxyPayload(port: nil, error: "无法解析代理端口响应")
     }
 
     private nonisolated static func decodeStatus(_ json: String) -> TsnetStatusPayload {

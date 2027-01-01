@@ -7,12 +7,15 @@ import "C"
 
 import (
 	"context"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net"
+	"net/netip"
 	"os"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -49,6 +52,11 @@ type forwardResponse struct {
 	Error string `json:"error,omitempty"`
 }
 
+type socksProxyResponse struct {
+	Port  int    `json:"port,omitempty"`
+	Error string `json:"error,omitempty"`
+}
+
 type activeForward struct {
 	listener net.Listener
 	cancel   context.CancelFunc
@@ -65,6 +73,9 @@ var (
 	loginStarted  bool
 	forwards      = map[int64]*activeForward{}
 	nextForwardID atomic.Int64
+	socksListener net.Listener
+	socksPort     int
+	socksCancel   context.CancelFunc
 
 	logMu   sync.Mutex
 	logRing []string
@@ -436,6 +447,216 @@ func tsnet_close_forward(id C.longlong) {
 	}
 }
 
+//export tsnet_ensure_socks_proxy
+func tsnet_ensure_socks_proxy() *C.char {
+	mu.Lock()
+	if socksListener != nil && socksPort > 0 {
+		port := socksPort
+		mu.Unlock()
+		return jsonCString(socksProxyResponse{Port: port})
+	}
+	parentCtx := runCtx
+	if parentCtx == nil {
+		parentCtx = context.Background()
+	}
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		mu.Unlock()
+		return jsonCString(socksProxyResponse{Error: fmt.Sprintf("socks listen failed: %v", err)})
+	}
+	tcpAddr, ok := ln.Addr().(*net.TCPAddr)
+	if !ok {
+		_ = ln.Close()
+		mu.Unlock()
+		return jsonCString(socksProxyResponse{Error: "failed to resolve socks port"})
+	}
+
+	ctx, cancel := context.WithCancel(parentCtx)
+	socksListener = ln
+	socksPort = tcpAddr.Port
+	socksCancel = cancel
+	mu.Unlock()
+
+	appendLog("local SOCKS5 proxy listening on 127.0.0.1:%d", tcpAddr.Port)
+	go serveSocks5Loop(ctx, ln)
+
+	return jsonCString(socksProxyResponse{Port: tcpAddr.Port})
+}
+
+func serveSocks5Loop(ctx context.Context, ln net.Listener) {
+	defer func() {
+		_ = ln.Close()
+		mu.Lock()
+		if socksListener == ln {
+			socksListener = nil
+			socksPort = 0
+			socksCancel = nil
+		}
+		mu.Unlock()
+	}()
+
+	for {
+		conn, err := ln.Accept()
+		if err != nil {
+			if !errors.Is(err, net.ErrClosed) {
+				appendLog("socks5 accept error: %v", err)
+			}
+			return
+		}
+		go handleSocks5Conn(ctx, conn)
+	}
+}
+
+func handleSocks5Conn(parentCtx context.Context, client net.Conn) {
+	defer client.Close()
+	_ = client.SetDeadline(time.Now().Add(15 * time.Second))
+
+	// 1. Greeting: VER, NMETHODS, METHODS...
+	var hdr [2]byte
+	if _, err := io.ReadFull(client, hdr[:]); err != nil || hdr[0] != 0x05 {
+		return
+	}
+	nMethods := int(hdr[1])
+	if nMethods > 0 {
+		methods := make([]byte, nMethods)
+		if _, err := io.ReadFull(client, methods); err != nil {
+			return
+		}
+	}
+	// Reply: VER=5, METHOD=0 (NO AUTH)
+	if _, err := client.Write([]byte{0x05, 0x00}); err != nil {
+		return
+	}
+
+	// 2. Request: VER, CMD, RSV, ATYP, DST.ADDR, DST.PORT
+	var req [4]byte
+	if _, err := io.ReadFull(client, req[:]); err != nil || req[0] != 0x05 {
+		return
+	}
+	if req[1] != 0x01 { // Only CONNECT
+		_, _ = client.Write([]byte{0x05, 0x07, 0x00, 0x01, 0, 0, 0, 0, 0, 0})
+		return
+	}
+
+	var host string
+	switch req[3] {
+	case 0x01: // IPv4
+		var ip [4]byte
+		if _, err := io.ReadFull(client, ip[:]); err != nil {
+			return
+		}
+		host = net.IP(ip[:]).String()
+	case 0x03: // Domain
+		var lenBuf [1]byte
+		if _, err := io.ReadFull(client, lenBuf[:]); err != nil {
+			return
+		}
+		domain := make([]byte, int(lenBuf[0]))
+		if _, err := io.ReadFull(client, domain); err != nil {
+			return
+		}
+		host = string(domain)
+	case 0x04: // IPv6
+		var ip [16]byte
+		if _, err := io.ReadFull(client, ip[:]); err != nil {
+			return
+		}
+		host = net.IP(ip[:]).String()
+	default:
+		_, _ = client.Write([]byte{0x05, 0x08, 0x00, 0x01, 0, 0, 0, 0, 0, 0})
+		return
+	}
+
+	var portBuf [2]byte
+	if _, err := io.ReadFull(client, portBuf[:]); err != nil {
+		return
+	}
+	port := int(binary.BigEndian.Uint16(portBuf[:]))
+	targetAddr := net.JoinHostPort(host, strconv.Itoa(port))
+
+	// Clear handshake deadline before dialing target
+	_ = client.SetDeadline(time.Time{})
+
+	remote, err := dialSmartForBrowser(parentCtx, host, targetAddr)
+	if err != nil {
+		appendLog("socks5 dial %s failed: %v", targetAddr, err)
+		_, _ = client.Write([]byte{0x05, 0x05, 0x00, 0x01, 0, 0, 0, 0, 0, 0})
+		return
+	}
+	defer remote.Close()
+
+	// Success reply
+	if _, err := client.Write([]byte{0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0}); err != nil {
+		return
+	}
+
+	errCh := make(chan error, 2)
+	go func() {
+		_, e := io.Copy(remote, client)
+		errCh <- e
+	}()
+	go func() {
+		_, e := io.Copy(client, remote)
+		errCh <- e
+	}()
+
+	select {
+	case <-parentCtx.Done():
+	case <-errCh:
+	}
+}
+
+func dialSmartForBrowser(parentCtx context.Context, host string, targetAddr string) (net.Conn, error) {
+	mu.Lock()
+	srv := server
+	mu.Unlock()
+
+	dialCtx, cancel := context.WithTimeout(parentCtx, 20*time.Second)
+	defer cancel()
+
+	route := classifyBrowserHost(host)
+	directDialer := &net.Dialer{Timeout: 12 * time.Second, KeepAlive: 30 * time.Second}
+
+	switch route {
+	case "tsnet":
+		if srv == nil {
+			return nil, errors.New("内置 Tailscale 未启动")
+		}
+		return srv.Dial(dialCtx, "tcp", targetAddr)
+	case "tsnet_then_direct":
+		if srv != nil {
+			if c, err := srv.Dial(dialCtx, "tcp", targetAddr); err == nil {
+				return c, nil
+			}
+		}
+		return directDialer.DialContext(dialCtx, "tcp", targetAddr)
+	default:
+		return directDialer.DialContext(dialCtx, "tcp", targetAddr)
+	}
+}
+
+func classifyBrowserHost(host string) string {
+	lower := strings.ToLower(strings.TrimSpace(host))
+	if lower == "localhost" || lower == "127.0.0.1" || lower == "::1" {
+		return "direct"
+	}
+	if strings.HasSuffix(lower, ".ts.net") || (!strings.Contains(lower, ".") && !strings.Contains(lower, ":")) {
+		return "tsnet"
+	}
+	if addr, err := netip.ParseAddr(lower); err == nil {
+		tsV4 := netip.MustParsePrefix("100.64.0.0/10")
+		tsV6 := netip.MustParsePrefix("fd7a:115c:a1e0::/48")
+		if tsV4.Contains(addr) || tsV6.Contains(addr) {
+			return "tsnet"
+		}
+		if addr.IsPrivate() {
+			return "tsnet_then_direct"
+		}
+	}
+	return "direct"
+}
+
 //export tsnet_logout
 func tsnet_logout() *C.char {
 	mu.Lock()
@@ -464,6 +685,15 @@ func tsnet_stop() {
 }
 
 func stopLocked() {
+	if socksCancel != nil {
+		socksCancel()
+		socksCancel = nil
+	}
+	if socksListener != nil {
+		_ = socksListener.Close()
+		socksListener = nil
+	}
+	socksPort = 0
 	for id, fwd := range forwards {
 		fwd.cancel()
 		_ = fwd.listener.Close()
