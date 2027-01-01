@@ -173,10 +173,30 @@ func tsnet_start(stateDirC *C.char, hostnameC *C.char, authKeyC *C.char) *C.char
 
 	appendLog("tsnet server started (hostname=%s)", hostname)
 
+	// 开启接收子网路由（RouteAll = true，等价于 tailscale set --accept-routes），
+	// 使内置浏览器和 SSH 可访问 Tailnet 节点广播的内网子网（如 192.168.x.x / 10.x.x.x）。
+	go enableSubnetRoutes(ctx, lc)
+
 	// Watch IPN bus in background to capture AuthURL promptly and auto-trigger interactive login when needed.
 	go watchBus(ctx, lc, authKey != "")
 
 	return tsnet_get_status_json()
+}
+
+func enableSubnetRoutes(ctx context.Context, lc *local.Client) {
+	callCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	_, err := lc.EditPrefs(callCtx, &ipn.MaskedPrefs{
+		Prefs: ipn.Prefs{
+			RouteAll: true,
+		},
+		RouteAllSet: true,
+	})
+	if err != nil {
+		appendLog("enable RouteAll (subnet routes) error: %v", err)
+	} else {
+		appendLog("RouteAll enabled (accepting Tailnet subnet routes)")
+	}
 }
 
 func watchBus(ctx context.Context, lc *local.Client, hasAuthKey bool) {
@@ -215,6 +235,7 @@ func watchBus(ctx context.Context, lc *local.Client, hasAuthKey bool) {
 					lastAuthURL = ""
 					lastError = ""
 					mu.Unlock()
+					go enableSubnetRoutes(ctx, lc)
 				} else if st == ipn.NeedsLogin && !hasAuthKey {
 					mu.Lock()
 					shouldTrigger := !loginStarted

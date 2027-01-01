@@ -535,8 +535,13 @@ final class SSHSessionManager {
 
     private static func shouldRouteViaEmbeddedTailscale(hostname: String) -> Bool {
         let lower = hostname.lowercased()
-        // 100.64.0.0/10 Tailscale CGNAT 网段、.ts.net MagicDNS 域名，或无点号的 MagicDNS 短主机名（如 my-server）
-        if lower.hasPrefix("100.") || lower.hasSuffix(".ts.net") || !lower.contains(".") {
+        // Tailscale CGNAT 网段、.ts.net MagicDNS、无点号短主机名，以及常见的 Tailnet 子网路由私网地址
+        if lower.hasPrefix("100.")
+            || lower.hasSuffix(".ts.net")
+            || !lower.contains(".")
+            || lower.hasPrefix("192.168.")
+            || lower.hasPrefix("10.")
+            || lower.hasPrefix("172.") {
             return true
         }
         return false
