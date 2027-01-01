@@ -3,6 +3,7 @@ import SwiftUI
 enum RootTab: Hashable {
     case hosts
     case browser
+    case vnc
 }
 
 struct RootTabView: View {
@@ -23,6 +24,12 @@ struct RootTabView: View {
                     Label("浏览器", systemImage: "safari.fill")
                 }
                 .tag(RootTab.browser)
+
+            VNCListView()
+                .tabItem {
+                    Label("VNC", systemImage: "display")
+                }
+                .tag(RootTab.vnc)
         }
         .tint(AppTheme.accentGreen)
     }

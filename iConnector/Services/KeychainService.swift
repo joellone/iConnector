@@ -115,4 +115,20 @@ final class KeychainService: Sendable {
         deleteSecret(account: "sshkey.private.\(keyID.uuidString)")
         deleteSecret(account: "sshkey.passphrase.\(keyID.uuidString)")
     }
+
+    func saveVNCPassword(_ password: String, bookmarkID: UUID) throws {
+        if password.isEmpty {
+            deleteSecret(account: "vnc.password.\(bookmarkID.uuidString)")
+        } else {
+            try saveSecret(password, account: "vnc.password.\(bookmarkID.uuidString)")
+        }
+    }
+
+    func loadVNCPassword(bookmarkID: UUID) -> String? {
+        loadSecret(account: "vnc.password.\(bookmarkID.uuidString)")
+    }
+
+    func deleteVNCPassword(bookmarkID: UUID) {
+        deleteSecret(account: "vnc.password.\(bookmarkID.uuidString)")
+    }
 }
