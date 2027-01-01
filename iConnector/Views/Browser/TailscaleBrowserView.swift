@@ -23,6 +23,7 @@ final class BrowserController: NSObject, WKNavigationDelegate, WKUIDelegate {
     private(set) var lastError: String?
     private(set) var activeProxyPort: Int = 0
     private(set) var proxyMode: BrowserProxyMode = .httpConnect
+    private(set) var upstreamStrategy: BrowserUpstreamStrategy = .auto
     var useDesktopMode: Bool = false
 
     /// 跨 Tab / 从终端打开链接时的全局路由
@@ -31,6 +32,56 @@ final class BrowserController: NSObject, WKNavigationDelegate, WKUIDelegate {
     private(set) var webView: WKWebView?
     private var configuredProxyMode: BrowserProxyMode?
     private var observations: [NSKeyValueObservation] = []
+    private weak var boundSessionStore: SessionStore?
+
+    func bindSessionStore(_ store: SessionStore) {
+        boundSessionStore = store
+        syncRouterConfig()
+    }
+
+    func activeJumpSession(in store: SessionStore?) -> TerminalSessionRecord? {
+        guard let store else { return nil }
+        switch upstreamStrategy {
+        case .tsnetOnly:
+            return nil
+        case .sshSession(let id):
+            return store.sessions.first(where: { $0.hostID == id && $0.manager.activeSSHClient != nil })
+        case .auto:
+            return store.sessions.first(where: { $0.manager.activeSSHClient != nil })
+        }
+    }
+
+    func syncRouterConfig() {
+        let tsPort = EmbeddedTailscaleManager.shared.socksProxyPort
+        let strategy = upstreamStrategy
+        let store = boundSessionStore
+        BrowserProxyRouter.shared.updateRouting(tsnetPort: tsPort, strategy: strategy) { requestedStrategy in
+            await MainActor.run {
+                guard let store else { return nil }
+                switch requestedStrategy {
+                case .tsnetOnly:
+                    return nil
+                case .sshSession(let id):
+                    if let rec = store.sessions.first(where: { $0.hostID == id }),
+                       let client = rec.manager.activeSSHClient {
+                        return (rec.alias, client)
+                    }
+                    return nil
+                case .auto:
+                    if let rec = store.sessions.first(where: { $0.manager.activeSSHClient != nil }),
+                       let client = rec.manager.activeSSHClient {
+                        return (rec.alias, client)
+                    }
+                    return nil
+                }
+            }
+        }
+    }
+
+    func setUpstreamStrategy(_ strategy: BrowserUpstreamStrategy) {
+        upstreamStrategy = strategy
+        syncRouterConfig()
+    }
 
     var hasActivePage: Bool {
         !currentURLString.isEmpty
@@ -60,15 +111,25 @@ final class BrowserController: NSObject, WKNavigationDelegate, WKUIDelegate {
 
     func ensureWebViewConfigured(forceRebuild: Bool = false) async {
         let tsManager = EmbeddedTailscaleManager.shared
-        var desiredPort = 0
+        var tsnetPort = 0
 
         if tsManager.isEnabled {
             do {
-                desiredPort = try await tsManager.ensureSocksProxyPort()
+                tsnetPort = try await tsManager.ensureSocksProxyPort()
             } catch {
                 lastError = error.localizedDescription
             }
         }
+
+        var desiredPort = tsnetPort
+        if proxyMode == .httpConnect {
+            do {
+                desiredPort = try await BrowserProxyRouter.shared.ensureStarted()
+            } catch {
+                lastError = error.localizedDescription
+            }
+        }
+        syncRouterConfig()
 
         if !forceRebuild, webView != nil, activeProxyPort == desiredPort, configuredProxyMode == proxyMode {
             return
@@ -319,6 +380,7 @@ struct TailscaleBrowserView: View {
     @Environment(\.modelContext) private var modelContext
     @Environment(\.openURL) private var systemOpenURL
     @Environment(BrowserController.self) private var browser
+    @Environment(SessionStore.self) private var sessionStore
     @Query(sort: \BrowserBookmark.createdAt, order: .reverse) private var bookmarks: [BrowserBookmark]
     @Query(sort: \ServerHost.lastConnectedAt, order: .reverse) private var hosts: [ServerHost]
 
@@ -422,7 +484,11 @@ struct TailscaleBrowserView: View {
         .background(AppTheme.background.ignoresSafeArea())
         .task {
             tsManager.startIfEnabled()
+            browser.bindSessionStore(sessionStore)
             await browser.ensureWebViewConfigured()
+        }
+        .onChange(of: sessionStore.sessions.count) { _, _ in
+            browser.syncRouterConfig()
         }
         .sheet(isPresented: $showingSettings) {
             TailscaleSettingsView(tsManager: tsManager, keepAliveManager: keepAliveManager)
@@ -437,21 +503,75 @@ struct TailscaleBrowserView: View {
     }
 
     private func addressBar(addressText: Binding<String>) -> some View {
-        HStack(spacing: 8) {
-            Button {
-                showingSettings = true
+        let activeSSH = browser.activeJumpSession(in: sessionStore)
+        let connectedSessions = sessionStore.sessions.filter { $0.manager.activeSSHClient != nil }
+
+        return HStack(spacing: 8) {
+            Menu {
+                Section("内网代理出口") {
+                    Button {
+                        browser.setUpstreamStrategy(.auto)
+                    } label: {
+                        if browser.upstreamStrategy == .auto {
+                            Label("自动（已连 SSH 跳板优先，否则走 TS）", systemImage: "checkmark")
+                        } else {
+                            Text("自动（已连 SSH 跳板优先，否则走 TS）")
+                        }
+                    }
+
+                    ForEach(connectedSessions) { rec in
+                        Button {
+                            browser.setUpstreamStrategy(.sshSession(rec.hostID))
+                        } label: {
+                            if browser.upstreamStrategy == .sshSession(rec.hostID) {
+                                Label("SSH 跳板：\(rec.alias)", systemImage: "checkmark")
+                            } else {
+                                Text("SSH 跳板：\(rec.alias)")
+                            }
+                        }
+                    }
+
+                    Button {
+                        browser.setUpstreamStrategy(.tsnetOnly)
+                    } label: {
+                        if browser.upstreamStrategy == .tsnetOnly {
+                            Label("仅内置 Tailscale（tsnet）", systemImage: "checkmark")
+                        } else {
+                            Text("仅内置 Tailscale（tsnet）")
+                        }
+                    }
+                }
+
+                if connectedSessions.isEmpty {
+                    Section {
+                        Button {
+                            browser.selectedMainTab = .hosts
+                        } label: {
+                            Label("去连接一台 SSH 主机作为跳板…", systemImage: "terminal")
+                        }
+                    }
+                }
+
+                Divider()
+
+                Button {
+                    showingSettings = true
+                } label: {
+                    Label("Tailscale 与后台保活设置…", systemImage: "gearshape")
+                }
             } label: {
                 HStack(spacing: 4) {
                     Circle()
-                        .fill(proxyBadgeColor)
+                        .fill(activeSSH != nil ? AppTheme.accentGreen : proxyBadgeColor)
                         .frame(width: 7, height: 7)
-                    Text("TS")
+                    Text(activeSSH != nil ? "SSH·\(activeSSH!.alias)" : "TS")
                         .font(.system(size: 11, weight: .bold, design: .monospaced))
-                        .foregroundStyle(proxyBadgeColor)
+                        .foregroundStyle(activeSSH != nil ? AppTheme.accentGreen : proxyBadgeColor)
+                        .lineLimit(1)
                 }
                 .padding(.horizontal, 8)
                 .padding(.vertical, 7)
-                .background(proxyBadgeColor.opacity(0.14), in: Capsule())
+                .background((activeSSH != nil ? AppTheme.accentGreen : proxyBadgeColor).opacity(0.14), in: Capsule())
             }
             .buttonStyle(.plain)
 
@@ -524,14 +644,20 @@ struct TailscaleBrowserView: View {
                     }
 
                     VStack(alignment: .leading, spacing: 3) {
-                        Text("Tailscale 共享浏览器")
+                        Text("Tailscale / SSH 共享浏览器")
                             .font(.headline)
                             .foregroundStyle(AppTheme.textPrimary)
-                        Text(browser.activeProxyPort > 0
-                             ? "共享内置 tsnet 通道（\(browser.proxyMode.rawValue) :\(browser.activeProxyPort)），兼容 Shadowrocket"
-                             : "等待内置 Tailscale 代理就绪…")
-                            .font(.caption)
-                            .foregroundStyle(AppTheme.textSecondary)
+                        if let jump = browser.activeJumpSession(in: sessionStore) {
+                            Text("已自动复用 SSH 跳板「\(jump.alias)」访问内网子网（:\(browser.activeProxyPort)），兼容 Shadowrocket")
+                                .font(.caption)
+                                .foregroundStyle(AppTheme.accentGreen)
+                        } else {
+                            Text(browser.activeProxyPort > 0
+                                 ? "共享内置 tsnet 通道（\(browser.proxyMode.rawValue) :\(browser.activeProxyPort)）；连上任意 SSH 主机后还可自动走 SSH 跳板"
+                                 : "等待内置 Tailscale 代理就绪…")
+                                .font(.caption)
+                                .foregroundStyle(AppTheme.textSecondary)
+                        }
                     }
                     Spacer()
                 }
@@ -873,16 +999,27 @@ struct TailscaleBrowserView: View {
     private func runDiagnostics() {
         showingDiagnostics = true
         isDiagnosing = true
+        browser.syncRouterConfig()
         let targetURL = browser.currentURLString.isEmpty ? browser.addressInput : browser.currentURLString
         let proxyModeLabel = browser.proxyMode.rawValue
         let lastErr = browser.lastError ?? "(none)"
+        let routerStats = BrowserProxyRouter.shared.snapshotStats()
+
         Task {
+            var sshProbeLine = "SSH 跳板：未指定目标地址"
+            if let url = BrowserController.normalizeURL(targetURL), let host = url.host {
+                let port = url.port ?? (url.scheme?.lowercased() == "https" ? 443 : 80)
+                sshProbeLine = await BrowserProxyRouter.shared.probeViaSSH(host: host, port: port)
+            }
             let goReport = await tsManager.diagnoseURL(targetURL)
             let logs = await tsManager.fetchLogs()
-            let recentLogs = logs.split(separator: "\n").suffix(15).joined(separator: "\n")
+            let recentLogs = logs.split(separator: "\n").suffix(12).joined(separator: "\n")
             diagnosticReport = """
             WebView ProxyMode: \(proxyModeLabel) (port=\(browser.activeProxyPort))
             WebView LastError: \(lastErr)
+            RouterPort: \(routerStats.port) | RouterHits: \(routerStats.hitCount)
+            RouterLast: \(routerStats.lastTarget) -> \(routerStats.lastRoute) \(routerStats.lastError)
+            \(sshProbeLine)
             --- tsnet 探测 ---
             \(goReport)
             --- 最近日志 ---

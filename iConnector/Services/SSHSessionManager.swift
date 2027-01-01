@@ -92,6 +92,12 @@ final class SSHSessionManager {
 
     private var client: SSHClient?
     private var stdinWriter: TTYStdinWriter?
+
+    /// 当前已连通且可用于 `direct-tcpip` 端口转发的 SSH 客户端（供内置浏览器复用）
+    var activeSSHClient: SSHClient? {
+        guard state.isConnected, let client, client.isConnected else { return nil }
+        return client
+    }
     private var sessionTask: Task<Void, Never>?
     private var heartbeatTask: Task<Void, Never>?
     private var probeTask: Task<Void, Never>?
