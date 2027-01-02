@@ -16,6 +16,8 @@ struct TailscaleSettingsView: View {
     @State private var showLogs = false
     @State private var logsText = ""
     @State private var addedPeerIPs: Set<String> = []
+    @State private var pingingPeerIPs: Set<String> = []
+    @State private var peerPingResults: [String: TsnetPingResult] = [:]
 
     var body: some View {
         NavigationStack {
@@ -135,35 +137,76 @@ struct TailscaleSettingsView: View {
                 }
 
                 if tsManager.isRunning && !tsManager.peers.isEmpty {
-                    Section("同 Tailnet 设备（\(tsManager.peers.count)）") {
+                    Section {
                         ForEach(tsManager.peers) { peer in
-                            HStack(spacing: 10) {
-                                Circle()
-                                    .fill(peer.online ? AppTheme.accentGreen : AppTheme.textMuted)
-                                    .frame(width: 8, height: 8)
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text(peer.hostName)
-                                        .font(.system(size: 14, weight: .semibold))
-                                        .foregroundStyle(AppTheme.textPrimary)
-                                    Text("\(peer.ip) · \(peer.os)")
-                                        .font(.system(size: 11, design: .monospaced))
-                                        .foregroundStyle(AppTheme.textSecondary)
-                                }
-                                Spacer()
-                                if alreadyHasHost(ip: peer.ip) || addedPeerIPs.contains(peer.ip) {
-                                    Text("已添加")
-                                        .font(.caption)
-                                        .foregroundStyle(AppTheme.textMuted)
-                                } else if peer.os.lowercased() == "linux" || peer.os.lowercased() == "macos" {
-                                    Button("添加") {
-                                        quickAddHost(for: peer)
+                            VStack(alignment: .leading, spacing: 6) {
+                                HStack(spacing: 10) {
+                                    Circle()
+                                        .fill(peer.online ? (peer.isDirectP2P ? AppTheme.accentGreen : AppTheme.accentAmber) : AppTheme.textMuted)
+                                        .frame(width: 8, height: 8)
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        HStack(spacing: 6) {
+                                            Text(peer.hostName)
+                                                .font(.system(size: 14, weight: .semibold))
+                                                .foregroundStyle(AppTheme.textPrimary)
+                                            if peer.isDirectP2P {
+                                                BadgePill("已打洞直连", icon: "bolt.fill", tint: AppTheme.accentGreen)
+                                            } else if peer.isActiveTraffic {
+                                                BadgePill(peer.compactTunnelBadge, icon: "arrow.triangle.branch", tint: AppTheme.accentAmber)
+                                            }
+                                        }
+                                        Text("\(peer.ip) · \(peer.os)")
+                                            .font(.system(size: 11, design: .monospaced))
+                                            .foregroundStyle(AppTheme.textSecondary)
+                                        Text(peer.detailedTunnelText)
+                                            .font(.system(size: 11, design: .monospaced))
+                                            .foregroundStyle(peer.isDirectP2P ? AppTheme.accentGreen : (peer.isActiveTraffic ? AppTheme.accentAmber : AppTheme.textMuted))
+                                            .lineLimit(1)
                                     }
-                                    .font(.caption.bold())
-                                    .foregroundStyle(AppTheme.accentGreen)
-                                    .buttonStyle(.borderless)
+                                    Spacer()
+                                    if peer.online {
+                                        Button {
+                                            runPeerPing(peer)
+                                        } label: {
+                                            if pingingPeerIPs.contains(peer.ip) {
+                                                ProgressView()
+                                                    .controlSize(.mini)
+                                            } else {
+                                                Text("打洞测速")
+                                                    .font(.caption.bold())
+                                                    .foregroundStyle(AppTheme.accentBlue)
+                                            }
+                                        }
+                                        .buttonStyle(.borderless)
+                                        .disabled(pingingPeerIPs.contains(peer.ip))
+                                    }
+                                    if alreadyHasHost(ip: peer.ip) || addedPeerIPs.contains(peer.ip) {
+                                        Text("已添加")
+                                            .font(.caption)
+                                            .foregroundStyle(AppTheme.textMuted)
+                                    } else if peer.os.lowercased() == "linux" || peer.os.lowercased() == "macos" {
+                                        Button("添加") {
+                                            quickAddHost(for: peer)
+                                        }
+                                        .font(.caption.bold())
+                                        .foregroundStyle(AppTheme.accentGreen)
+                                        .buttonStyle(.borderless)
+                                    }
+                                }
+
+                                if let pingRes = peerPingResults[peer.ip] {
+                                    Text(pingRes.summaryText)
+                                        .font(.system(size: 11, design: .monospaced))
+                                        .foregroundStyle(pingRes.direct ? AppTheme.accentGreen : (pingRes.error == nil ? AppTheme.accentAmber : AppTheme.accentRed))
+                                        .padding(.leading, 18)
                                 }
                             }
+                            .padding(.vertical, 2)
                         }
+                    } header: {
+                        Text("同 Tailnet 设备与打洞状态（\(tsManager.peers.count)）")
+                    } footer: {
+                        Text("绿色「已打洞直连」表示 P2P UDP 直连已建立；琥珀色「DERP」表示走中继转发。点「打洞测速」可主动触发 DISCO 打洞并查看实时延迟。")
                     }
                 }
 
@@ -249,6 +292,15 @@ struct TailscaleSettingsView: View {
         if tsManager.isRunning { return AppTheme.accentGreen }
         if tsManager.needsLogin { return AppTheme.accentBlue }
         return AppTheme.accentAmber
+    }
+
+    private func runPeerPing(_ peer: TsnetPeer) {
+        pingingPeerIPs.insert(peer.ip)
+        Task {
+            let res = await tsManager.pingPeer(ip: peer.ip)
+            peerPingResults[peer.ip] = res
+            pingingPeerIPs.remove(peer.ip)
+        }
     }
 
     private func alreadyHasHost(ip: String) -> Bool {

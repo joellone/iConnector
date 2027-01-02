@@ -66,6 +66,7 @@ final class VNCSessionManager {
     private(set) var currentImage: CGImage?
     private(set) var frameRevision: UInt64 = 0
     private(set) var tunnelLabel: String = ""
+    private(set) var tunnelPeerHost: String = ""
     private(set) var remoteClipboard: String = ""
     private(set) var totalBytesReceived: Int64 = 0
 
@@ -183,20 +184,20 @@ final class VNCSessionManager {
 
         do {
             // 1. 解析是否优先使用已连接的 SSH 会话（direct-tcpip）
-            let resolvedSSH: (alias: String, client: SSHClient)? = {
+            let resolvedSSH: (alias: String, hostname: String, client: SSHClient)? = {
                 switch profile.tunnelChoice {
                 case .tsnetOnly:
                     return nil
                 case .sshSession(let hostID):
                     if let rec = sessionStore.sessions.first(where: { $0.hostID == hostID }),
                        let client = rec.manager.activeSSHClient {
-                        return (rec.alias, client)
+                        return (rec.alias, rec.hostname, client)
                     }
                     return nil
                 case .auto:
                     if let rec = sessionStore.sessions.first(where: { $0.manager.activeSSHClient != nil }),
                        let client = rec.manager.activeSSHClient {
-                        return (rec.alias, client)
+                        return (rec.alias, rec.hostname, client)
                     }
                     return nil
                 }
@@ -209,6 +210,7 @@ final class VNCSessionManager {
 
             if let ssh = resolvedSSH {
                 tunnelLabel = "SSH·\(ssh.alias) → \(profile.host):\(profile.port)"
+                tunnelPeerHost = ssh.hostname
                 state = .connecting("正在通过 SSH（\(ssh.alias)）建立 VNC 隧道...")
 
                 let originator = try SocketAddress(ipAddress: "127.0.0.1", port: 0)
@@ -236,6 +238,7 @@ final class VNCSessionManager {
 
             if EmbeddedTailscaleManager.shared.isEnabled && Self.shouldUseTsnet(host: profile.host) {
                 tunnelLabel = "TS → \(profile.host):\(profile.port)"
+                tunnelPeerHost = profile.host
                 state = .connecting("正在通过内置 Tailscale 拨号 \(profile.host):\(profile.port)...")
                 let fwd = try await EmbeddedTailscaleManager.shared.openForward(host: profile.host, port: profile.port)
                 guard !Task.isCancelled else {

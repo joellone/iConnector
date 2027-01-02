@@ -28,18 +28,20 @@ import (
 
 	"tailscale.com/client/local"
 	"tailscale.com/ipn"
+	"tailscale.com/tailcfg"
 	"tailscale.com/tsnet"
 )
 
 type statusResponse struct {
-	State        string     `json:"state"`
-	AuthURL      string     `json:"authURL,omitempty"`
-	SelfIP       string     `json:"selfIP,omitempty"`
-	Hostname     string     `json:"hostname,omitempty"`
-	TailnetName  string     `json:"tailnetName,omitempty"`
-	LoginName    string     `json:"loginName,omitempty"`
-	Error        string     `json:"error,omitempty"`
-	Peers        []peerInfo `json:"peers,omitempty"`
+	State       string     `json:"state"`
+	AuthURL     string     `json:"authURL,omitempty"`
+	SelfIP      string     `json:"selfIP,omitempty"`
+	SelfRelay   string     `json:"selfRelay,omitempty"`
+	Hostname    string     `json:"hostname,omitempty"`
+	TailnetName string     `json:"tailnetName,omitempty"`
+	LoginName   string     `json:"loginName,omitempty"`
+	Error       string     `json:"error,omitempty"`
+	Peers       []peerInfo `json:"peers,omitempty"`
 }
 
 type peerInfo struct {
@@ -48,6 +50,19 @@ type peerInfo struct {
 	IP       string `json:"ip"`
 	OS       string `json:"os"`
 	Online   bool   `json:"online"`
+	Active   bool   `json:"active"`
+	CurAddr  string `json:"curAddr,omitempty"`
+	Relay    string `json:"relay,omitempty"`
+	RxBytes  int64  `json:"rxBytes,omitempty"`
+	TxBytes  int64  `json:"txBytes,omitempty"`
+}
+
+type pingPeerResponse struct {
+	Direct    bool   `json:"direct"`
+	Endpoint  string `json:"endpoint,omitempty"`
+	DERP      string `json:"derp,omitempty"`
+	LatencyMs int    `json:"latencyMs,omitempty"`
+	Error     string `json:"error,omitempty"`
 }
 
 type forwardResponse struct {
@@ -351,6 +366,7 @@ func tsnet_get_status_json() *C.char {
 		if len(st.Self.TailscaleIPs) > 0 {
 			resp.SelfIP = st.Self.TailscaleIPs[0].String()
 		}
+		resp.SelfRelay = st.Self.Relay
 		if user, ok := st.User[st.Self.UserID]; ok {
 			resp.LoginName = user.LoginName
 		}
@@ -367,6 +383,11 @@ func tsnet_get_status_json() *C.char {
 				IP:       p.TailscaleIPs[0].String(),
 				OS:       p.OS,
 				Online:   p.Online,
+				Active:   p.Active,
+				CurAddr:  p.CurAddr,
+				Relay:    p.Relay,
+				RxBytes:  p.RxBytes,
+				TxBytes:  p.TxBytes,
 			})
 		}
 	}
@@ -939,6 +960,71 @@ func stopLocked() {
 	runCtx = nil
 	lastAuthURL = ""
 	loginStarted = false
+}
+
+//export tsnet_ping_peer
+func tsnet_ping_peer(ipC *C.char) *C.char {
+	ipStr := strings.TrimSpace(C.GoString(ipC))
+	addr, err := netip.ParseAddr(ipStr)
+	if err != nil {
+		return jsonCString(pingPeerResponse{Error: "无效的 Tailscale IP"})
+	}
+
+	mu.Lock()
+	lc := localClient
+	ctx := runCtx
+	mu.Unlock()
+
+	if lc == nil || ctx == nil {
+		return jsonCString(pingPeerResponse{Error: "内置 Tailscale 未启动"})
+	}
+
+	// 最多发送 3 次 DISCO Ping，既测速又主动触发 NAT 打洞；一旦打洞直连立即返回
+	var lastResp pingPeerResponse
+	for attempt := 0; attempt < 3; attempt++ {
+		callCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		res, pingErr := lc.Ping(callCtx, addr, tailcfg.PingDisco)
+		cancel()
+		if pingErr != nil {
+			lastResp = pingPeerResponse{Error: pingErr.Error()}
+			continue
+		}
+		if res.Err != "" {
+			lastResp = pingPeerResponse{Error: res.Err}
+			continue
+		}
+		ms := int(res.LatencySeconds * 1000)
+		if res.Endpoint != "" {
+			appendLog("ping %s -> DIRECT %s (%dms)", ipStr, res.Endpoint, ms)
+			return jsonCString(pingPeerResponse{
+				Direct:    true,
+				Endpoint:  res.Endpoint,
+				LatencyMs: ms,
+			})
+		}
+		derpCode := res.DERPRegionCode
+		if derpCode == "" && res.DERPRegionID > 0 {
+			derpCode = fmt.Sprintf("derp-%d", res.DERPRegionID)
+		}
+		lastResp = pingPeerResponse{
+			Direct:    false,
+			DERP:      derpCode,
+			LatencyMs: ms,
+		}
+		// 给后台 UDP 打洞一点收敛时间，再尝试下一次探测
+		if attempt < 2 {
+			select {
+			case <-ctx.Done():
+				return jsonCString(lastResp)
+			case <-time.After(450 * time.Millisecond):
+			}
+		}
+	}
+
+	if lastResp.Error == "" {
+		appendLog("ping %s -> DERP(%s) (%dms)", ipStr, lastResp.DERP, lastResp.LatencyMs)
+	}
+	return jsonCString(lastResp)
 }
 
 //export tsnet_diagnose_url

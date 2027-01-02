@@ -10,6 +10,15 @@ struct TerminalSessionView: View {
     @Bindable var record: TerminalSessionRecord
     let host: ServerHost?
 
+    @State private var tsManager = EmbeddedTailscaleManager.shared
+    @State private var isPingingPeer = false
+    @State private var pingBannerText: String?
+
+    private var matchedTsPeer: TsnetPeer? {
+        guard tsManager.isEnabled else { return nil }
+        return tsManager.peer(matchingHost: record.hostname)
+    }
+
     private var currentTheme: TerminalTheme {
         TerminalTheme.byID(record.themeID)
     }
@@ -105,6 +114,21 @@ struct TerminalSessionView: View {
         }
     }
 
+    private func triggerPeerPing(_ peer: TsnetPeer) {
+        guard !isPingingPeer else { return }
+        isPingingPeer = true
+        pingBannerText = "正在向 \(peer.hostName) 发送 DISCO 探测并尝试打洞…"
+        Task {
+            let result = await tsManager.pingPeer(ip: peer.ip)
+            pingBannerText = result.summaryText
+            isPingingPeer = false
+            try? await Task.sleep(for: .seconds(4))
+            if pingBannerText == result.summaryText {
+                pingBannerText = nil
+            }
+        }
+    }
+
     private var topStatusBar: some View {
         HStack(spacing: 10) {
             Button {
@@ -140,15 +164,40 @@ struct TerminalSessionView: View {
                         icon: record.ptyMode.isLocked ? "lock.fill" : nil,
                         tint: record.ptyMode.isLocked ? AppTheme.accentGreen : AppTheme.accentAmber
                     )
+                    if let peer = matchedTsPeer, (peer.isDirectP2P || peer.isActiveTraffic || record.manager.state.isConnected) {
+                        Button {
+                            triggerPeerPing(peer)
+                        } label: {
+                            BadgePill(
+                                isPingingPeer ? "探测中…" : peer.compactTunnelBadge,
+                                icon: peer.isDirectP2P ? "bolt.fill" : "arrow.triangle.branch",
+                                tint: peer.isDirectP2P ? AppTheme.accentGreen : AppTheme.accentAmber
+                            )
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(isPingingPeer)
+                    }
                 }
 
                 Text(
-                    record.manager.state.isConnecting && !record.manager.connectionHint.isEmpty
-                        ? record.manager.connectionHint
-                        : record.connectionSubtitle
+                    pingBannerText ?? (
+                        record.manager.state.isConnecting && !record.manager.connectionHint.isEmpty
+                            ? record.manager.connectionHint
+                            : (matchedTsPeer?.isDirectP2P == true && record.manager.state.isConnected
+                                ? "已打洞直连 · \(matchedTsPeer?.curAddr ?? record.connectionSubtitle)"
+                                : record.connectionSubtitle)
+                    )
                 )
                 .font(.system(size: 11, design: .monospaced))
-                .foregroundStyle(record.manager.state.isConnecting ? AppTheme.accentAmber : AppTheme.textSecondary)
+                .foregroundStyle(
+                    pingBannerText != nil
+                        ? AppTheme.accentBlue
+                        : (record.manager.state.isConnecting
+                            ? AppTheme.accentAmber
+                            : (matchedTsPeer?.isDirectP2P == true && record.manager.state.isConnected
+                                ? AppTheme.accentGreen
+                                : AppTheme.textSecondary))
+                )
                 .lineLimit(1)
             }
 

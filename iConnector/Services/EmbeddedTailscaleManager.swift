@@ -8,14 +8,86 @@ struct TsnetPeer: Codable, Identifiable, Hashable {
     let ip: String
     let os: String
     let online: Bool
+    let active: Bool?
+    let curAddr: String?
+    let relay: String?
+    let rxBytes: Int64?
+    let txBytes: Int64?
 
     var id: String { ip }
+
+    /// 是否已打洞建立 P2P 直连（Tailscale CurAddr 非空即表示直接 UDP 隧道已打通）
+    var isDirectP2P: Bool {
+        guard let curAddr, !curAddr.isEmpty else { return false }
+        return true
+    }
+
+    var isActiveTraffic: Bool {
+        active == true
+    }
+
+    /// 紧凑徽章文字（用于终端顶栏 / 主机卡片）
+    var compactTunnelBadge: String {
+        if isDirectP2P {
+            return "直连"
+        }
+        if let relay, !relay.isEmpty {
+            return "DERP·\(relay)"
+        }
+        return online ? "中继" : "离线"
+    }
+
+    /// 详细说明文字（用于设置页设备列表）
+    var detailedTunnelText: String {
+        if isDirectP2P, let curAddr {
+            return "已打洞直连 · \(curAddr)"
+        }
+        if isActiveTraffic {
+            if let relay, !relay.isEmpty {
+                return "中继转发 · DERP(\(relay))"
+            }
+            return "中继转发"
+        }
+        if online {
+            if let relay, !relay.isEmpty {
+                return "在线待机 · DERP(\(relay))"
+            }
+            return "在线待机"
+        }
+        return "离线"
+    }
+}
+
+struct TsnetPingResult: Codable, Sendable {
+    let direct: Bool
+    let endpoint: String?
+    let derp: String?
+    let latencyMs: Int?
+    let error: String?
+
+    var summaryText: String {
+        if let error, !error.isEmpty {
+            return "探测失败：\(error)"
+        }
+        let ms = latencyMs ?? 0
+        if direct {
+            if let ep = endpoint, !ep.isEmpty {
+                return "打洞直连 \(ms)ms (\(ep))"
+            }
+            return "打洞直连 \(ms)ms"
+        }
+        if let derp, !derp.isEmpty {
+            return "DERP(\(derp)) 中继 \(ms)ms"
+        }
+        return "中继 \(ms)ms"
+    }
 }
 
 struct TsnetStatusPayload: Codable {
     let state: String
     let authURL: String?
     let selfIP: String?
+    let selfRelay: String?
     let hostname: String?
     let tailnetName: String?
     let loginName: String?
@@ -82,6 +154,7 @@ final class EmbeddedTailscaleManager {
     private(set) var backendState: String = "Stopped"
     private(set) var authURL: String?
     private(set) var selfIP: String?
+    private(set) var selfRelay: String?
     private(set) var tailnetName: String?
     private(set) var loginName: String?
     private(set) var lastError: String?
@@ -107,6 +180,9 @@ final class EmbeddedTailscaleManager {
         switch backendState {
         case "Running":
             if let selfIP {
+                if let selfRelay, !selfRelay.isEmpty {
+                    return "已连 · \(selfIP) · \(selfRelay)"
+                }
                 return "已连 · \(selfIP)"
             }
             return "已连接"
@@ -240,6 +316,25 @@ final class EmbeddedTailscaleManager {
         }.value
     }
 
+    /// 按 IP / 主机名 / MagicDNS 查找对应的 Tailnet 节点（用于展示是否打洞直连）
+    func peer(matchingHost host: String) -> TsnetPeer? {
+        let lower = host.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !lower.isEmpty else { return nil }
+        return peers.first { peer in
+            peer.ip.lowercased() == lower
+                || peer.hostName.lowercased() == lower
+                || peer.dnsName.lowercased() == lower
+        }
+    }
+
+    func pingPeer(ip: String) async -> TsnetPingResult {
+        let result = await Task.detached(priority: .userInitiated) {
+            Self.callPingPeer(ip: ip)
+        }.value
+        refreshStatusNow()
+        return result
+    }
+
     func diagnoseURL(_ urlString: String) async -> String {
         await Task.detached(priority: .userInitiated) {
             let cURL = strdup(urlString)
@@ -336,7 +431,7 @@ final class EmbeddedTailscaleManager {
                     Self.callGetStatus()
                 }.value
                 self.apply(payload)
-                let delaySeconds: UInt64 = self.isRunning ? 8 : 1
+                let delaySeconds: UInt64 = self.isRunning ? 4 : 1
                 try? await Task.sleep(for: .seconds(delaySeconds))
             }
         }
@@ -350,6 +445,7 @@ final class EmbeddedTailscaleManager {
             authURL = nil
         }
         selfIP = payload.selfIP
+        selfRelay = payload.selfRelay
         tailnetName = payload.tailnetName
         loginName = payload.loginName
         if let err = payload.error, !err.isEmpty {
@@ -377,7 +473,7 @@ final class EmbeddedTailscaleManager {
             free(cKey)
         }
         guard let ptr = tsnet_start(cDir, cHost, cKey) else {
-            return TsnetStatusPayload(state: "Error", authURL: nil, selfIP: nil, hostname: nil, tailnetName: nil, loginName: nil, error: "tsnet_start returned nil", peers: nil)
+            return TsnetStatusPayload(state: "Error", authURL: nil, selfIP: nil, selfRelay: nil, hostname: nil, tailnetName: nil, loginName: nil, error: "tsnet_start returned nil", peers: nil)
         }
         defer { tsnet_free_string(ptr) }
         return decodeStatus(String(cString: ptr))
@@ -385,7 +481,7 @@ final class EmbeddedTailscaleManager {
 
     private nonisolated static func callRequestLoginURL() -> TsnetStatusPayload {
         guard let ptr = tsnet_request_login_url() else {
-            return TsnetStatusPayload(state: "Stopped", authURL: nil, selfIP: nil, hostname: nil, tailnetName: nil, loginName: nil, error: nil, peers: nil)
+            return TsnetStatusPayload(state: "Stopped", authURL: nil, selfIP: nil, selfRelay: nil, hostname: nil, tailnetName: nil, loginName: nil, error: nil, peers: nil)
         }
         defer { tsnet_free_string(ptr) }
         return decodeStatus(String(cString: ptr))
@@ -393,7 +489,7 @@ final class EmbeddedTailscaleManager {
 
     private nonisolated static func callGetStatus() -> TsnetStatusPayload {
         guard let ptr = tsnet_get_status_json() else {
-            return TsnetStatusPayload(state: "Stopped", authURL: nil, selfIP: nil, hostname: nil, tailnetName: nil, loginName: nil, error: nil, peers: nil)
+            return TsnetStatusPayload(state: "Stopped", authURL: nil, selfIP: nil, selfRelay: nil, hostname: nil, tailnetName: nil, loginName: nil, error: nil, peers: nil)
         }
         defer { tsnet_free_string(ptr) }
         return decodeStatus(String(cString: ptr))
@@ -401,10 +497,25 @@ final class EmbeddedTailscaleManager {
 
     private nonisolated static func callLogout() -> TsnetStatusPayload {
         guard let ptr = tsnet_logout() else {
-            return TsnetStatusPayload(state: "Stopped", authURL: nil, selfIP: nil, hostname: nil, tailnetName: nil, loginName: nil, error: nil, peers: nil)
+            return TsnetStatusPayload(state: "Stopped", authURL: nil, selfIP: nil, selfRelay: nil, hostname: nil, tailnetName: nil, loginName: nil, error: nil, peers: nil)
         }
         defer { tsnet_free_string(ptr) }
         return decodeStatus(String(cString: ptr))
+    }
+
+    private nonisolated static func callPingPeer(ip: String) -> TsnetPingResult {
+        let cIP = strdup(ip)
+        defer { free(cIP) }
+        guard let ptr = tsnet_ping_peer(cIP) else {
+            return TsnetPingResult(direct: false, endpoint: nil, derp: nil, latencyMs: nil, error: "tsnet_ping_peer returned nil")
+        }
+        defer { tsnet_free_string(ptr) }
+        let json = String(cString: ptr)
+        if let data = json.data(using: .utf8),
+           let decoded = try? JSONDecoder().decode(TsnetPingResult.self, from: data) {
+            return decoded
+        }
+        return TsnetPingResult(direct: false, endpoint: nil, derp: nil, latencyMs: nil, error: "无法解析 Ping 响应")
     }
 
     private nonisolated static func callOpenForward(target: String) -> TsnetForwardPayload {
@@ -440,6 +551,6 @@ final class EmbeddedTailscaleManager {
            let decoded = try? JSONDecoder().decode(TsnetStatusPayload.self, from: data) {
             return decoded
         }
-        return TsnetStatusPayload(state: "Error", authURL: nil, selfIP: nil, hostname: nil, tailnetName: nil, loginName: nil, error: "状态 JSON 解析失败", peers: nil)
+        return TsnetStatusPayload(state: "Error", authURL: nil, selfIP: nil, selfRelay: nil, hostname: nil, tailnetName: nil, loginName: nil, error: "状态 JSON 解析失败", peers: nil)
     }
 }

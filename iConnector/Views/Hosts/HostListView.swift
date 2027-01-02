@@ -53,7 +53,8 @@ struct HostListView: View {
                                 HostCardRow(
                                     host: host,
                                     keyName: keyName(for: host),
-                                    activeState: existingSession?.manager.state
+                                    activeState: existingSession?.manager.state,
+                                    tsPeer: tsManager.isEnabled ? tsManager.peer(matchingHost: host.hostname) : nil
                                 )
                                 .onTapGesture {
                                     connect(to: host)
@@ -403,6 +404,7 @@ private struct HostCardRow: View {
     let host: ServerHost
     let keyName: String?
     let activeState: SSHConnectionState?
+    let tsPeer: TsnetPeer?
 
     var body: some View {
         HStack(spacing: 14) {
@@ -447,6 +449,13 @@ private struct HostCardRow: View {
                         )
                     } else if host.isTailscaleAddress {
                         BadgePill("Tailscale", tint: AppTheme.accentBlue)
+                    }
+                    if let tsPeer, (tsPeer.isDirectP2P || activeState != nil || tsPeer.isActiveTraffic) {
+                        BadgePill(
+                            tsPeer.compactTunnelBadge,
+                            icon: tsPeer.isDirectP2P ? "bolt.fill" : "arrow.triangle.branch",
+                            tint: tsPeer.isDirectP2P ? AppTheme.accentGreen : AppTheme.accentAmber
+                        )
                     }
                 }
 

@@ -21,6 +21,12 @@ struct VNCSessionView: View {
     @State private var altActive = false
     @State private var superActive = false
     @State private var clipboardToast: String?
+    @State private var tsManager = EmbeddedTailscaleManager.shared
+
+    private var matchedTsPeer: TsnetPeer? {
+        guard tsManager.isEnabled, !session.manager.tunnelPeerHost.isEmpty else { return nil }
+        return tsManager.peer(matchingHost: session.manager.tunnelPeerHost)
+    }
 
     private var activeModifiers: [UInt32] {
         var mods: [UInt32] = []
@@ -141,6 +147,13 @@ struct VNCSessionView: View {
                         .font(.system(size: 14, weight: .semibold))
                         .foregroundStyle(AppTheme.textPrimary)
                         .lineLimit(1)
+                    if let peer = matchedTsPeer, (peer.isDirectP2P || peer.isActiveTraffic || session.manager.state.isConnected) {
+                        BadgePill(
+                            peer.compactTunnelBadge,
+                            icon: peer.isDirectP2P ? "bolt.fill" : "arrow.triangle.branch",
+                            tint: peer.isDirectP2P ? AppTheme.accentGreen : AppTheme.accentAmber
+                        )
+                    }
                 }
 
                 HStack(spacing: 6) {
